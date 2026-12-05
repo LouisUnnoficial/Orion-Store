@@ -1,6 +1,7 @@
 package com.orion.store
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
@@ -32,6 +33,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 class OrionActivity : ComponentActivity() {
+    override fun attachBaseContext(newBase: Context) = super.attachBaseContext(Lang.wrap(newBase))
     private val vm: MainViewModel by viewModels()
     private var pending: ((Int, Intent?) -> Unit)? = null
     private val results = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r -> pending?.also { pending = null }?.invoke(r.resultCode, r.data) }
@@ -56,6 +58,7 @@ class OrionActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= 29) { window.isNavigationBarContrastEnforced = false; window.isStatusBarContrastEnforced = false }
         WindowCompat.setDecorFitsSystemWindows(window, false)
         super.onCreate(savedInstanceState)
+        vm.syncLocale(this)
         // Phones stay portrait; tablets, foldables and TVs follow their screen. A manifest lock forced tablets into a letterboxed portrait window.
         lockOrientation()
         ResultHost.launch = { i, cb -> pending = cb; results.launch(i) }
@@ -82,9 +85,15 @@ class OrionActivity : ComponentActivity() {
         super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig); lockOrientation()
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        lockOrientation()
+        vm.syncLocale(this)
+    }
+
     override fun onResume() { super.onResume(); vm.onResume() }
     override fun onStart() { super.onStart(); AutoUpdate.uiVisible = true }
-    override fun onStop() { AutoUpdate.uiVisible = false; super.onStop() }
+    override fun onStop() { AutoUpdate.uiVisible = false; Store.flush(); super.onStop() }
 
     // Full screen (Settings, on by default): status bar hidden, a swipe from the top peeks it. Re-applied on focus since old APIs drop the flag.
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -117,5 +126,6 @@ class OrionActivity : ComponentActivity() {
     private fun handle(i: Intent?) {
         vm.deepLink(i?.data); vm.onNotificationIntent(i)
         if (i?.action == Intent.ACTION_SHOW_APP_INFO) i.getStringExtra(Intent.EXTRA_PACKAGE_NAME)?.let(vm::showAppInfo)
+        if (i?.action == Intent.ACTION_SEND && i.type?.startsWith("text/") == true) i.getStringExtra(Intent.EXTRA_TEXT)?.let(vm::handleSharedText)
     }
 }

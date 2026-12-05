@@ -141,8 +141,8 @@ That design carries through the app. Orion tracks installed packages, surfaces u
     <td width="50%" valign="top">
       <img src="assets/feature-release.svg" width="64" alt="Release intelligence icon"><br>
       <strong>Release intelligence</strong><br>
-      Orion reads public metadata, resolves upstream releases, and keeps source provenance visible instead of burying it behind a store-owned backend. It reads your device architecture and recommends the right APK.<br><br>
-      <code>Public JSON</code> <code>Mirrors</code> <code>Multi-source parsing</code> <code>ABI detection</code>
+      Orion reads public metadata, resolves upstream releases, and keeps source provenance visible instead of burying it behind a store-owned backend. It reads your device architecture, recommends the right APK, and lets you lock preferred variants.<br><br>
+      <code>Public JSON</code> <code>Mirrors</code> <code>Multi-source parsing</code> <code>ABI detection</code> <code>Variant lock</code>
     </td>
     <td width="50%" valign="top">
       <img src="assets/feature-update.svg" width="64" alt="Update center icon"><br>
@@ -155,7 +155,7 @@ That design carries through the app. Orion tracks installed packages, surfaces u
     <td width="50%" valign="top">
       <img src="assets/feature-install.svg" width="64" alt="Native install flow icon"><br>
       <strong>Native install flow</strong><br>
-      System installer, a specific installer, Shizuku silent installs, or the built-in <strong>wireless ADB</strong> installer that skips Android's 24-hour wait for unverified apps. Set it up once through a guided notification.<br><br>
+      System installer, a specific installer, Shizuku silent installs, or the built-in <strong>wireless ADB</strong> installer that skips Android's 24-hour wait for unverified apps, with optional off-Wi-Fi fallback to Android's installer. Set it up once through a guided notification.<br><br>
       <code>Wireless ADB</code> <code>Shizuku</code> <code>Installer choice</code>
     </td>
     <td width="50%" valign="top">
@@ -207,6 +207,20 @@ That design carries through the app. Orion tracks installed packages, surfaces u
       <code>XAPK</code> <code>APKM</code> <code>APKS</code>
     </td>
   </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="assets/feature-shizuku.svg" width="64" alt="Shizuku apps icon"><br>
+      <strong>Shizuku apps</strong><br>
+      A store of its own for apps that need <strong>Shizuku</strong> to do their real work: permission tools, debloaters, automation. Browsed from the public awesome-shizuku catalog, each entry shows what the app does with Shizuku, then downloads the APK directly or adds the app to Orbit in one tap.<br><br>
+      <code>Shizuku apps</code> <code>Usage guides</code> <code>Add to Orbit</code>
+    </td>
+    <td width="50%" valign="top">
+      <img src="assets/feature-magisk.svg" width="64" alt="Magisk modules icon"><br>
+      <strong>Magisk modules</strong><br>
+      Root-level modules for <strong>Magisk</strong>, browsed straight from the community Alt Repo. Orion merges both of its JSON catalogs, so you can read exactly what a module changes before you flash it, then hand it to Magisk from the same download engine the rest of the store uses.<br><br>
+      <code>Magisk modules</code> <code>Alt Repo JSON</code> <code>Root</code>
+    </td>
+  </tr>
 </table>
 
 ### And a lot more
@@ -214,7 +228,7 @@ That design carries through the app. Orion tracks installed packages, surfaces u
 - **Material 3 Expressive design:** expressive springs, shape morphs, wavy progress, icon hand-off animations, and Material You colors.
 - **A real level system:** every ad, download, submission and Dino Run earns XP. Pilot cards turn Bronze, Silver and Gold, and you can flip yours to sign it.
 - **Fuel the Code:** a story-driven support quest, now in Chapter 2 · The Forkening, with bosses and badges to earn.
-- **Community:** submit apps straight from a GitHub, GitLab or Codeberg repo, build custom bundles, and climb the leaderboard.
+- **Community:** submit Android or Android TV apps straight from a GitHub, GitLab or Codeberg repo, build custom bundles, and climb the leaderboard.
 - **Personalization:** light, dark, dusk and OLED themes, custom fonts, pixel pull-to-refresh characters, layouts and visible tabs.
 
 <p align="center">
@@ -372,7 +386,7 @@ That split is intentional. The app stays focused on the client, while the data a
   </picture>
 </p>
 
-## <img src="assets/shape-1.svg" height="26" align="top"> Contributing
+## <img src="assets/shape-10.svg" height="26" align="top"> Contributing
 
 Contributions are welcome, especially in the areas that matter most to a store client: installer reliability, release resolution, UI polish, Android behavior, security tooling, and documentation. If you are changing catalog entries or store metadata, that work usually belongs in the data repository or the submission flow rather than in this client codebase.
 
@@ -385,7 +399,7 @@ Start with [ARCHITECTURE.md](ARCHITECTURE.md), then `ui/MainViewModel.kt`, `data
   </picture>
 </p>
 
-## <img src="assets/shape-2.svg" height="26" align="top"> Community
+## <img src="assets/shape-11.svg" height="26" align="top"> Community
 
 The project lives across a few public surfaces:
 
@@ -403,12 +417,14 @@ The project lives across a few public surfaces:
   </picture>
 </p>
 
-## Credits
+## <img src="assets/shape-12.svg" height="26" align="top"> Credits
 
 - **[Install with Options](https://github.com/zacharee/InstallWithOptions)** by Zachary Wander (MIT): Orion's "Install with options" sheet is inspired by its set of install options. Orion's version is its own implementation on top of `pm install`.
 - **[Dhizuku](https://github.com/iamr0s/Dhizuku)** and the **[Dhizuku API](https://github.com/iamr0s/Dhizuku-API)** by iamr0s (MIT): device owner installs and uninstalls.
 - **[Shizuku](https://github.com/RikkaApps/Shizuku)** by RikkaApps: silent installs and the Guardian tools.
 - **[Universal Android Debloater Next Generation](https://github.com/Universal-Debloater-Alliance/universal-android-debloater-next-generation)**: the package notes and removal ratings behind Debloat.
+- **[Magisk Modules Alt Repo](https://github.com/Magisk-Modules-Alt-Repo/json)**: the public JSON catalog behind the Magisk modules store, read from both its `json-v2` endpoint and the `json` repository.
+- **[awesome-shizuku](https://github.com/timschneeb/awesome-shizuku)**: the public JSON catalog behind the Shizuku apps store.
 
 <p align="center">
   Made with 💜 by <strong>RookieZ</strong>

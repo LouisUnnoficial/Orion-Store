@@ -21,7 +21,7 @@ import kotlin.math.max
 @Serializable data class LibraryEntry(val status: String, val fileName: String? = null, val version: String? = null, val downloadedAt: Long, val installedAt: Long? = null, val lastSeenAt: Long)
 @Serializable data class TabViewState(val query: String = "", val category: String = "All", val sort: SortOption = SortOption.NEWEST, val filterFavorites: Boolean = false)
 /** What Orion installed: the app's own versionName and the catalog version it was offered as, so later checks compare like with like. */
-@Serializable data class InstalledBuild(val versionName: String, val offered: String)
+@Serializable data class InstalledBuild(val versionName: String, val offered: String, val releaseDate: String = "")
 @Serializable data class IgnoredUpdate(val type: String, val timestamp: Long? = null, val version: String? = null)
 @Serializable data class UserProfile(val name: String, val avatarId: String? = null, val avatarUrl: String? = null, val createdAt: Long = 0)
 @Serializable data class CustomBundle(val id: String, val title: String, val description: String, val icon: String, val appIds: List<String>, val createdAt: Long = 0, val submittedAt: Long? = null)
@@ -34,6 +34,7 @@ import kotlin.math.max
     val theme: String = "light",
     val palette: String = "orion",
     val appFont: String = "spaceGrotesk",
+    val fontScale: Float = 1f,
     val customFonts: List<CustomFont> = emptyList(),
     val customPalettes: List<CustomPalette> = emptyList(),
     val storeLayout: String = "modern",
@@ -49,14 +50,26 @@ import kotlin.math.max
     /** Anti-farming: reward times in the last 24 hours, and today's game XP (keyed by epoch day). */
     val adStamps: List<Long> = emptyList(), val gameXpDay: Long = 0, val gameXpToday: Long = 0,
     val wifiOnly: Boolean = false,
+    /** Background auto-update waits for Wi-Fi. Downloads the user starts still follow [wifiOnly]. */
+    val autoWifiOnly: Boolean = false,
+    /** Apps left out of automatic updates. A manual Update still works. */
+    val autoSkip: Set<String> = emptySet(),
     /** Beta, Alpha and Nightly builds are hidden wherever a stable release exists; overrides per-app channels while on. */
     val stableOnly: Boolean = false,
+    /** Orion Store: automatically prefer newer pre-release builds (Beta, Alpha, Nightly) when available. */
+    val includePreReleases: Boolean = false,
+    /** Orbit: include pre-releases globally for all Orbit apps in addition to each entry's own pre-release setting. */
+    val orbitIncludePre: Boolean = false,
+    /** How Orbit entries are sorted on the Orbit tab. */
+    val orbitSort: OrbitSort = OrbitSort.UPDATE_DATE,
     val deleteApk: Boolean = false,
     val useShizuku: Boolean = false,
     /** Silent installs and uninstalls through Dhizuku's shared device owner. */
     val useDhizuku: Boolean = false,
     /** Root or Shizuku installs open a sheet of pm install options first; [installFlags] are the ones picked last time. */
     val installOptions: Boolean = false, val installFlags: List<String> = emptyList(),
+    /** Install silent Shizuku/Root packages only for the active foreground Android user, skipping Work Profile and secondary users. */
+    val installCurrentUserOnly: Boolean = true,
     /** Launcher icon and dock style, see [APP_ICONS] and [DOCKS]. */
     val appIcon: String = "default", val navDock: String = "pill",
     /** Where navigation sits on tablets, foldables and TVs: the side rail, or the phone dock at the bottom or top. */
@@ -74,6 +87,8 @@ import kotlin.math.max
     val cloudBackupUri: String = "", val cloudBackupEvery: String = "off", val lastCloudBackup: Long = 0,
     /** Install through Orion's built-in wireless ADB (shell user), skipping the 24-hour unverified-app wait. */
     val directInstall: Boolean = false,
+    /** What to do when direct install has no Wi-Fi: "" = ask each time, "installer" = use Android's installer. */
+    val offWifiInstall: String = "",
     val installerPreference: String = "system",
     val installerPackage: String = "",
     val installerLabel: String = "",
@@ -118,6 +133,10 @@ import kotlin.math.max
     /** Personal tokens for Orbit. GitHub is the same value as [githubToken], shared with Developer tools. */
     val gitlabToken: String = "",
     val codebergToken: String = "",
+    /** Days a new Orbit release waits before it is offered. 0 offers it the day it appears. */
+    val orbitMinAgeDays: Int = 0,
+    /** How often Orion looks for updates in the background, in minutes. 0 looks only while Orion is open. */
+    val checkEveryMin: Int = 360,
     val forcedStoreUpdate: ForcedSnapshot? = null,
     val installedVersions: Map<String, String> = emptyMap(),
     val lastRemoteVersions: Map<String, String> = emptyMap(),
@@ -126,6 +145,8 @@ import kotlin.math.max
     val resolvedPackageNames: Map<String, String> = emptyMap(),
     val packageOwners: Map<String, String> = emptyMap(),
     val ignoredUpdates: Map<String, IgnoredUpdate> = emptyMap(),
+    /** Catalog app IDs hidden from Store browsing and update prompts. */
+    val hiddenApps: Set<String> = emptySet(),
     /** Per-app manage choice (false = out of My Apps and updates); apps without one follow [skipOtherStores]. */
     val appManage: Map<String, Boolean> = emptyMap(),
     val skipOtherStores: Boolean = false,
@@ -147,10 +168,37 @@ import kotlin.math.max
     val seenFlags: Set<String> = emptySet(),
     val devConfigEnabled: Boolean = false,
     val devConfigUrl: String = "",
+    /** Sweep: clear an app's cache as soon as its page opens. Off by default, and needs Shizuku or root. */
+    val autoCleanCache: Boolean = false,
     /** Orion AI: the button on store tabs, chat sounds, and the provider in use. Keys stay on this device and only go to their own provider. */
     val aiButton: Boolean = true,
     val aiSounds: Boolean = true,
-    val aiProvider: String = "gemini",
+    val soundEnabled: Boolean = true,
+    val soundVolume: Float = 0.7f,
+    val soundClick: Boolean = true,
+    val soundDialTick: Boolean = true,
+    val soundDockSwitch: Boolean = true,
+    val soundPullRefresh: Boolean = true,
+    val soundSearch: Boolean = true,
+    val soundScreenshot: Boolean = true,
+    val soundWishlist: Boolean = true,
+    val soundDownloadStart: Boolean = true,
+    val soundDownloadEnd: Boolean = true,
+    val soundUpdateAvailable: Boolean = true,
+    val soundAppInstall: Boolean = true,
+    val soundInstallBlocked: Boolean = true,
+    val soundOrbitAdd: Boolean = true,
+    val soundAppSubmit: Boolean = true,
+    val soundLeaderboard: Boolean = true,
+    val soundApkDelete: Boolean = true,
+    val soundUninstall: Boolean = true,
+    val soundVolumeAdjust: Boolean = true,
+    val soundRecommendedScroll: Boolean = true,
+    val soundCardRowScroll: Boolean = true,
+    val doubleDockBootCount: Int = 0,
+    val doubleDockFreshInstall: Boolean = false,
+    val doubleDockGuideSeen: Boolean = false,
+    val aiProvider: String = "aimlapi",
     val aiKeys: Map<String, String> = emptyMap(),
     val aiModels: Map<String, String> = emptyMap(),
     val aiBaseUrl: String = "",
@@ -160,17 +208,84 @@ import kotlin.math.max
     @Transient val coinFlipHintCount: Int = 0,
     /** The sideloading-protection shield in the header, on whenever the phone has the developer-verification component. Off only from Orion Xtra. */
     val verifierBadge: Boolean = true,
+    /** Lock the first variant the user picks (or the auto-detected best match); skip the picker on future downloads unless the preferred variant is unavailable. */
+    val lockVariant: Boolean = false,
+    /** The architecture string the user last chose or was auto-detected, e.g. "ARM64". Empty = not set yet. */
+    val preferredVariant: String = "",
+    /** Second swipeable dock (pill: swipe up, classic bar: swipe left), default dock on launch (1 or 2), and per-dock tab assignments ("about"/Dev always locked to Dock 1). */
+    val dock2Enabled: Boolean = true,
+    val defaultDock: Int = 1,
+    val dock1Tabs: List<String> = emptyList(),
+    val dock2Tabs: List<String> = emptyList(),
 ) {
+    companion object {
+        val DEFAULT_DOCK1_TABS = listOf("android", "pc", "tv", "orbit", "myapps", "about")
+        val DEFAULT_DOCK2_TABS = listOf("shizu", "magisk")
+        val CONFIGURABLE_DOCK_TABS = listOf("android", "pc", "tv", "orbit", "shizu", "magisk", "myapps")
+    }
     fun toggleHiddenTab(tab: String): Settings {
-        val next = if (tab in hiddenTabs) hiddenTabs - tab else hiddenTabs + tab
+        val k = tab.lowercase()
+        if (k == "about") return this
+        val next = if (k in hiddenTabs) hiddenTabs - k else hiddenTabs + k
         return if (listOf("android", "pc", "tv").none { it !in next }) this else copy(hiddenTabs = next)
     }
+    fun resolvedDocks(): Pair<List<String>, List<String>> {
+        val allowed = CONFIGURABLE_DOCK_TABS.toSet()
+        val d1Saved = dock1Tabs.map { it.lowercase() }.filter { it in allowed }.distinct()
+        val d2Saved = dock2Tabs.map { it.lowercase() }.filter { it in allowed && it !in d1Saved }.distinct()
+        val unassigned = CONFIGURABLE_DOCK_TABS.filter { it !in d1Saved && it !in d2Saved }
+        val d1 = (d1Saved + unassigned.filter { it in DEFAULT_DOCK1_TABS }).distinct() + "about"
+        val d2 = (d2Saved + unassigned.filter { it in DEFAULT_DOCK2_TABS }).distinct()
+        return d1 to d2
+    }
+    fun moveTabToDock(tabKey: String, dock: Int): Settings {
+        val k = tabKey.lowercase()
+        if (k == "about" || k !in CONFIGURABLE_DOCK_TABS) return this
+        val (d1, d2) = resolvedDocks()
+        val c1 = d1.filter { it != "about" && it != k }
+        val c2 = d2.filter { it != "about" && it != k }
+        return if (dock <= 1) copy(dock1Tabs = c1 + k, dock2Tabs = c2) else copy(dock1Tabs = c1, dock2Tabs = c2 + k)
+    }
+    fun resetDocks() = copy(dock2Enabled = true, defaultDock = 1, dock1Tabs = emptyList(), dock2Tabs = emptyList())
     fun withInstaller(pref: String, pkg: String = "", label: String = "") =
         copy(installerPreference = pref, installerPackage = if (pref == "package") pkg else "", installerLabel = if (pref == "package") label else "")
     val perf get() = if (perfMode == "auto") (if (Device.lowEnd) "lite" else "balanced") else perfMode
     /** Endless decorative motion (turning shapes, pulses, hero auto-advance, tilt) stops in Lite and with animations off. */
     val calm get() = disableAnimations || perf == "lite"
     fun streamOf(id: String) = if (stableOnly) "Stable" else appStreams[id] ?: "Stable"
+    /** Resolves the channel for an [OrbitApp], preserving the user's pre-release track (explicit or installed) only while pre-releases are enabled. */
+    fun orbitStreamOf(o: OrbitApp): String {
+        val allowPre = !stableOnly && (o.includePre || orbitIncludePre)
+        if (!allowPre) return "Stable"
+        appStreams[o.id]?.takeIf { it != "Stable" }?.let { return it }
+        installedVersions[o.id]?.let { CatalogProcessor.detectStream("", it, false) }?.takeIf { it != "Stable" }?.let { return it }
+        return "Stable"
+    }
+    /** Resolves the active channel for [app], honoring [stableOnly], per-app pins, installed pre-release builds, and global Store/Orbit pre-release flags. */
+    fun streamFor(app: AppItem): String {
+        if (stableOnly) return "Stable"
+        val allowPre = if (Orbit.owns(app.id)) {
+            orbitIncludePre || (app.availableVersions.firstOrNull { it.version == app.latestVersion }?.type?.let { it != "Stable" } == true) ||
+                (app.availableVersions.isNotEmpty() && app.availableVersions.all { it.type != "Stable" })
+        } else includePreReleases
+        if (!allowPre) {
+            if (Orbit.owns(app.id)) {
+                return app.availableVersions.firstOrNull { it.type == "Stable" }?.type
+                    ?: appStreams[app.id]?.takeIf { app.availableVersions.any { v -> v.type == it } }
+                    ?: "Stable"
+            }
+            return appStreams[app.id]?.takeIf { app.availableVersions.any { v -> v.type == it } } ?: "Stable"
+        }
+        appStreams[app.id]?.takeIf { it != "Stable" && app.availableVersions.any { v -> v.type == it } }?.let { return it }
+        val inst = installedVersions[app.id]
+        if (!inst.isNullOrEmpty()) {
+            val instStream = installedAs(app, inst, installedBuilds[app.id])?.type?.takeIf { it != "Stable" }
+                ?: CatalogProcessor.detectStream("", inst, false).takeIf { it != "Stable" }
+            if (instStream != null && app.availableVersions.any { it.type == instStream }) return instStream
+        }
+        if (app.availableVersions.isEmpty()) return "Stable"
+        return newestVersionOption(app.availableVersions)?.type ?: "Stable"
+    }
     fun hideInstaller(pkg: String) = if (pkg in hiddenInstallers) this else copy(hiddenInstallers = hiddenInstallers + pkg)
     fun incrementCoinFlipHint() = copy(coinFlipHintCount = minOf(3, coinFlipHintCount + 1))
     fun withPtrCharacter(c: String) = copy(pullToRefreshCharacter = if (c == "pikachu") "pokeball" else c)
@@ -195,6 +310,8 @@ import kotlin.math.max
     fun registerChangeRequest(now: Long) = copy(changeRequestCount = changeRequestCount + 1, submissionCount = submissionCount + 1, lastSubmissionTime = now)
     fun withSubmissionCount(c: Double) = copy(submissionCount = if (c.isFinite()) max(0.0, floor(c)).toInt() else 0)
     fun ignoreUpdate(id: String, type: String, version: String?, now: Long) = copy(ignoredUpdates = ignoredUpdates + (id to IgnoredUpdate(type, now, version)))
+    fun hideApp(id: String) = copy(hiddenApps = hiddenApps + id)
+    fun unhideApp(id: String) = copy(hiddenApps = hiddenApps - id)
     /** Stores an override only when it differs from what the store filter would decide. */
     fun withManaged(id: String, on: Boolean) = copy(appManage = appManage - id).let { if (isManaged(id, it) == on) it else it.copy(appManage = appManage + (id to on)) }
     fun withProfile(p: UserProfile?, now: Long) = copy(userProfile = p?.copy(createdAt = userProfile?.createdAt ?: now))
@@ -260,7 +377,7 @@ import kotlin.math.max
             appLibrary = appLibrary + (id to LibraryEntry("downloaded", file, prev?.version, prev?.downloadedAt ?: now, prev?.installedAt, now)),
         )
     }
-    fun failDownload(id: String) = copy(activeDownloads = activeDownloads - id, persistedDownloads = persistedDownloads - id)
+    fun failDownload(id: String) = copy(activeDownloads = activeDownloads - id, persistedDownloads = persistedDownloads - id, downloadProgress = downloadProgress - id, downloadStatus = downloadStatus - id)
     fun cancelDownload(id: String) = copy(activeDownloads = activeDownloads - id, persistedDownloads = persistedDownloads - id, downloadProgress = downloadProgress - id, downloadStatus = downloadStatus - id)
     fun recordInstalled(id: String, version: String?, file: String?, now: Long): DataState {
         val prev = appLibrary[id]

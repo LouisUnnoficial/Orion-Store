@@ -1,5 +1,8 @@
 package com.orion.store.data
 
+import android.content.Context
+import com.orion.store.R
+
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
@@ -14,65 +17,208 @@ const val ONE_WEEK_MS = 7L * 24 * 60 * 60 * 1000
 val collator: Collator = Collator.getInstance().apply { strength = Collator.SECONDARY }
 
 fun enc(s: String): String = URLEncoder.encode(s, "UTF-8").replace("+", "%20").replace("%21", "!").replace("%27", "'")
-    .replace("%28", "(").replace("%29", ")").replace("%7E", "~")
+    .replace("%28", "(").replace("%29", ")").replace("%7E", "~").replace("*", "%2A")
 
 fun sha256Hex(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
 // region versioning
-fun normalizeVersion(v: String?): String =
-    (v ?: "").lowercase().trim().removePrefix("v").substringBefore('-').substringBefore('+').replace(Regex("[^0-9.]"), "").trim()
+/**
+ * The comparable form of a version string.
+ *
+ * A numeric tail after a dash is a build number, and it is what tells one nightly from the next:
+ * `4.3.4-4445` and `4.3.4-4545` are different builds of the same release. A worded tail is a
+ * prerelease label instead (`1.2.3-beta`), which names the same build as `1.2.3` and is dropped.
+ */
+fun normalizeVersion(v: String?): String {
+    var s = (v ?: "").lowercase().trim().removePrefix("v").substringBefore('+')
+        .replace(Regex("""\([^)]*\)|\[[^\]]*]"""), "").substringBefore('(').substringBefore('[')
+    val dash = s.indexOf('-')
+    if (dash > 0) {
+        val tail = s.substring(dash + 1)
+        s = if (tail.isNotEmpty() && tail.first().isDigit()) s.replace('-', '.') else s.substring(0, dash)
+    }
+    return s.replace(Regex("[^0-9.]"), "").trim().trim('.')
+}
 
 fun isComparableVersion(v: String?) = normalizeVersion(v).isNotEmpty()
-fun isSameVersion(a: String?, b: String?) = !a.isNullOrEmpty() && !b.isNullOrEmpty() && normalizeVersion(a).let { it.isNotEmpty() && it == normalizeVersion(b) }
 
-fun compareVersions(a: String?, b: String?): Int {
-    if (a.isNullOrEmpty() || b.isNullOrEmpty()) return 0
-    val x = normalizeVersion(a); val y = normalizeVersion(b)
-    if (x.isEmpty() || y.isEmpty() || x == y) return 0
-    val p = x.split('.'); val q = y.split('.')
-    for (i in 0 until maxOf(p.size, q.size)) {
-        val m = p.getOrNull(i)?.toLongOrNull() ?: 0; val n = q.getOrNull(i)?.toLongOrNull() ?: 0
+private val PRERELEASE_TOKEN = Regex("""[-._ ](alpha|a|dev|pre|preview|beta|b|rc|canary|nightly|snapshot|debug)(?:[-._]?(\d+(?:\.\d+)*))?(?:$|[+]|[^a-z])""", RegexOption.IGNORE_CASE)
+private val CUSTOM_DASH_TAG = Regex("""\d+(?:\.\d+)+-([a-z]+(?:[._-]?\d+(?:\.\d+)*)?)(?:$|[-+_\s]|[^a-z0-9.])""", RegexOption.IGNORE_CASE)
+private val NON_PRERELEASE_TAGS = setOf(
+    "universal", "all", "arm", "arm64", "armeabi", "armv7", "arm7", "arm8", "v7a", "v8a",
+    "x86", "x64", "i386", "i686", "amd64", "tv", "androidtv", "fdroid", "foss", "play", "gplay",
+    "gms", "microg", "signed", "unsigned", "release", "android", "windows", "win32", "win64",
+    "linux", "macos", "osx",
+)
+private val VERSION_DISPLAY_TOKEN = Regex("""v?(\d+(?:\.\d+)+(?:[-._ ](?:alpha|a|dev|pre|preview|beta|b|rc|canary|nightly|snapshot|debug)(?:[-._]?\d+(?:\.\d+)*)?|-[a-z]+(?:[._-]?\d+(?:\.\d+)*)?|[-._]\d+)*)""", RegexOption.IGNORE_CASE)
+
+/** Parses pre-release stage (or custom post-dash build tag) + label + numeric build iteration, e.g. `-dev.3` -> `(2, "", [3])`, `-T115` -> `(0, "t", [115])`. */
+internal fun prereleaseSpec(v: String?): Triple<Int, String, List<Long>>? {
+    val s = v?.trim()?.ifEmpty { null } ?: return null
+    val m = PRERELEASE_TOKEN.find(s)
+    if (m != null) {
+        val stage = when (m.groupValues[1].lowercase()) {
+            "alpha", "a" -> 1
+            "dev", "nightly", "daily", "snapshot", "canary", "debug" -> 2
+            "beta", "b", "preview", "pre" -> 3
+            "rc" -> 4
+            else -> 2
+        }
+        val nums = m.groupValues[2].takeIf { it.isNotEmpty() }?.split('.', '-', '_')?.mapNotNull { it.toLongOrNull() }.orEmpty()
+        return Triple(stage, "", nums)
+    }
+    val cleaned = s.substringBefore('+').replace(Regex("""\([^)]*\)|\[[^\]]*]"""), "").replace(Regex("""\.(?:apk[sm]?|xapk)$""", RegexOption.IGNORE_CASE), "")
+    val cm = CUSTOM_DASH_TAG.find(cleaned) ?: return null
+    val raw = cm.groupValues[1].lowercase()
+    if (raw in NON_PRERELEASE_TAGS || raw.startsWith("arm") || raw.startsWith("x86") || raw.startsWith("win")) return null
+    val prefix = raw.takeWhile { it.isLetter() }
+    val tail = raw.drop(prefix.length).trimStart('.', '-', '_')
+    val nums = tail.takeIf { it.isNotEmpty() }?.split('.', '-', '_')?.mapNotNull { it.toLongOrNull() }.orEmpty()
+    return Triple(0, prefix, nums)
+}
+
+private fun comparePrerelease(a: Triple<Int, String, List<Long>>?, b: Triple<Int, String, List<Long>>?): Int {
+    if (a == null && b == null) return 0
+    if (a == null) return 1
+    if (b == null) return -1
+    if (a.first != b.first) return a.first.compareTo(b.first)
+    if (a.second != b.second) return a.second.compareTo(b.second)
+    for (i in 0 until maxOf(a.third.size, b.third.size)) {
+        val m = a.third.getOrNull(i) ?: 0L; val n = b.third.getOrNull(i) ?: 0L
         if (m != n) return m.compareTo(n)
     }
     return 0
 }
 
-fun preferredVersion(app: AppItem, stream: String = "Stable"): String {
-    if (app.availableVersions.isEmpty()) return app.latestVersion
-    app.availableVersions.firstOrNull { it.type == stream }?.let { return it.version }
-    if (stream != "Stable") app.availableVersions.firstOrNull { it.type == "Stable" }?.let { return it.version }
-    return app.availableVersions.firstOrNull()?.version ?: app.latestVersion
+fun VersionOption.rawVersion(): String = tag.takeIf { it.isNotBlank() } ?: variants.firstOrNull()?.name?.takeIf { it.isNotBlank() } ?: version
+
+fun VersionOption.displayVersion(): String {
+    if (prereleaseSpec(version) != null) return version.removePrefix("v")
+    val raw = tag.takeIf { it.isNotBlank() && prereleaseSpec(it) != null }
+        ?: variants.firstOrNull()?.name?.takeIf { it.isNotBlank() && prereleaseSpec(it) != null }
+    val extracted = raw?.let { VERSION_DISPLAY_TOKEN.find(it)?.groupValues?.get(1) }?.takeIf { prereleaseSpec(it) != null }
+    return extracted ?: version.removePrefix("v")
 }
+
+fun isDedicatedChannelOption(v: VersionOption): Boolean {
+    val t = "${v.tag} ${v.version} ${v.variants.joinToString(" ") { it.name }}".lowercase()
+    return listOf("nightly", "daily", "snapshot").any { it in t }
+}
+
+fun isSameVersion(a: String?, b: String?): Boolean {
+    if (a.isNullOrEmpty() || b.isNullOrEmpty()) return false
+    val na = normalizeVersion(a); val nb = normalizeVersion(b)
+    if (na.isEmpty() || na != nb) return false
+    val pa = prereleaseSpec(a); val pb = prereleaseSpec(b)
+    if (pa == pb) return true
+    // Keep bare label equivalence ("v2.0" == "2.0-rc") while separating numbered tags and pre-releases (dev.2 != dev.3, T112 != T115, dev.2 != 2.9.1)
+    if ((pa?.third?.isNotEmpty() == true) || (pb?.third?.isNotEmpty() == true) ||
+        (pa?.second?.isNotEmpty() == true && pb?.second?.isNotEmpty() == true && pa.second != pb.second)) return false
+    return true
+}
+
+fun compareVersions(a: String?, b: String?): Int {
+    if (a.isNullOrEmpty() || b.isNullOrEmpty()) return 0
+    val x = normalizeVersion(a); val y = normalizeVersion(b)
+    if (x.isEmpty() || y.isEmpty()) return 0
+    if (x != y) {
+        val p = x.split('.'); val q = y.split('.')
+        for (i in 0 until maxOf(p.size, q.size)) {
+            val m = p.getOrNull(i)?.toLongOrNull() ?: 0; val n = q.getOrNull(i)?.toLongOrNull() ?: 0
+            if (m != n) return m.compareTo(n)
+        }
+    }
+    return comparePrerelease(prereleaseSpec(a), prereleaseSpec(b))
+}
+
+fun newestVersionOption(versions: List<VersionOption>): VersionOption? {
+    if (versions.isEmpty()) return null
+    return versions.maxWithOrNull { a, b ->
+        val d = a.date.take(10).compareTo(b.date.take(10))
+        if (d != 0) d else {
+            val v = compareVersions(a.displayVersion(), b.displayVersion())
+            if (v != 0) v else STREAMS.indexOf(b.type).compareTo(STREAMS.indexOf(a.type))
+        }
+    }
+}
+
+fun preferredVersionOption(app: AppItem, stream: String = "Stable"): VersionOption? {
+    if (app.availableVersions.isEmpty()) return null
+    app.availableVersions.firstOrNull { it.type == stream }?.let { return it }
+    if (stream != "Stable") app.availableVersions.firstOrNull { it.type == "Stable" }?.let { return it }
+    return app.availableVersions.firstOrNull()
+}
+
+fun preferredVersion(app: AppItem, stream: String = "Stable"): String =
+    preferredVersionOption(app, stream)?.version ?: app.latestVersion
 
 /** The catalog version the installed build stands for. A Beta or Nightly often names itself differently from its release
  *  (1.4.2 on the phone, 20261020 or 1.5.0-beta3 in the catalog), so the build Orion installed is matched by its recorded offer first, then by an exact name. */
 fun installedAs(app: AppItem, installed: String, build: InstalledBuild?): VersionOption? {
-    build?.takeIf { it.versionName == installed }?.let { b -> app.availableVersions.firstOrNull { it.version == b.offered }?.let { return it } }
-    val raw = installed.lowercase().removePrefix("v")
-    return app.availableVersions.firstOrNull { it.version.lowercase().removePrefix("v") == raw }
+    val ip = prereleaseSpec(installed)
+    build?.takeIf { it.versionName == installed }?.let { b ->
+        val candidates = app.availableVersions.filter { it.displayVersion() == b.offered || it.version == b.offered }
+        val exact = if (ip != null) candidates.firstOrNull { val cp = prereleaseSpec(it.displayVersion()) ?: prereleaseSpec(it.rawVersion()); cp == null || cp == ip } else candidates.firstOrNull()
+        if (exact != null) return exact
+    }
+    // Compared in normalized form: the catalog writes 4.3.4.4445 while the phone reports
+    // 4.3.4-4445, and a raw string match could never see those as the same build.
+    val raw = normalizeVersion(installed)
+    val baseMatches = app.availableVersions.filter { normalizeVersion(it.version) == raw }
+    if (ip != null) {
+        return baseMatches.firstOrNull { (prereleaseSpec(it.displayVersion()) ?: prereleaseSpec(it.rawVersion())) == ip }
+    }
+    return baseMatches.firstOrNull { prereleaseSpec(it.displayVersion()) == null && prereleaseSpec(it.rawVersion()) == null } ?: baseMatches.firstOrNull()
+}
+
+/** Formats the version transition for Update pills and rows, showing release dates when a rebuild keeps the same APK version. */
+fun formatUpdateTransition(installed: String?, offered: String, build: InstalledBuild? = null, offerDate: String = ""): String {
+    val instClean = installed.orEmpty().removePrefix("v")
+    val offClean = offered.removePrefix("v")
+    if (installed.isNullOrEmpty()) return "v$offClean"
+    if (instClean.equals(offClean, ignoreCase = true) && offerDate.take(10).isNotEmpty()) {
+        val instDate = build?.takeIf { it.versionName == installed }?.releaseDate?.take(10).orEmpty()
+        return if (instDate.isNotEmpty() && offerDate.take(10) > instDate) "$instDate → ${offerDate.take(10)}"
+        else "v$offClean · ${offerDate.take(10)}"
+    }
+    return "v$instClean → v$offClean"
 }
 
 fun hasAvailableUpdate(app: AppItem, installed: String?, stream: String = "Stable", build: InstalledBuild? = null): Boolean {
     if (installed.isNullOrEmpty()) return false
-    val offer = preferredVersion(app, stream)
-    val known = installedAs(app, installed, build) ?: build?.takeIf { it.versionName == installed }?.let { VersionOption(stream, it.offered, "", emptyList()) }
-    if (known != null) {
-        if (known.version == offer) return false
-        // Same catalog naming on both sides: newer only when it really is; otherwise a different release of the same channel is an update
-        val c = compareVersions(offer, known.version)
-        return if (isComparableVersion(offer) && isComparableVersion(known.version) && normalizeVersion(offer) != normalizeVersion(known.version)) c > 0
-            else app.availableVersions.firstOrNull { it.version == offer }?.type == known.type
+    val offerOpt = preferredVersionOption(app, stream)
+    val offer = offerOpt?.version ?: app.latestVersion
+    val offerCmp = offerOpt?.displayVersion() ?: offer.removePrefix("v")
+    val known = installedAs(app, installed, build) ?: build?.takeIf { it.versionName == installed }?.let {
+        val offeredTag = if (prereleaseSpec(it.offered) != null || prereleaseSpec(it.versionName) == null) "" else it.versionName
+        VersionOption(stream, it.offered, "", emptyList(), offeredTag)
     }
-    return compareVersions(offer, installed) > 0
+    if (known != null) {
+        val knownCmp = known.displayVersion()
+        if (knownCmp == offerCmp) {
+            val offerDate = offerOpt?.date?.take(10).orEmpty()
+            val installedDate = build?.takeIf { it.versionName == installed }?.releaseDate?.take(10).orEmpty()
+            return offerDate.isNotEmpty() && installedDate.isNotEmpty() && offerDate > installedDate
+        }
+        // Same catalog naming on both sides: newer only when it really is; otherwise a different release of the same channel is an update
+        val c = compareVersions(offerCmp, knownCmp)
+        return if (isComparableVersion(offerCmp) && isComparableVersion(knownCmp) &&
+            (normalizeVersion(offerCmp) != normalizeVersion(knownCmp) || prereleaseSpec(offerCmp) != prereleaseSpec(knownCmp))) c > 0
+            else offerOpt?.type == known.type
+    }
+    return compareVersions(offerCmp, installed) > 0
 }
 
 fun isUpdateIgnored(app: AppItem, s: Settings, now: Long): Boolean {
     val ig = s.ignoredUpdates[app.id] ?: return false
+    val offeredVer = preferredVersionOption(app, s.streamFor(app))?.displayVersion() ?: preferredVersion(app, s.streamFor(app))
     return when (ig.type) {
         "never" -> true
         "week" -> ig.timestamp != null && now - ig.timestamp < ONE_WEEK_MS
         // Older builds stored latestVersion, which differs from the offered build when an app lists several versions
-        "version" -> isSameVersion(ig.version, preferredVersion(app, s.streamOf(app.id))) || isSameVersion(ig.version, app.latestVersion)
+        "version" -> isSameVersion(ig.version, offeredVer) || isSameVersion(ig.version, app.latestVersion)
+        // Stay on this version: anything newer than the saved cap stays hidden
+        "cap" -> compareVersions(offeredVer, ig.version) > 0
         else -> false
     }
 }
@@ -85,9 +231,52 @@ fun otherStore(id: String, s: Settings): String? = s.installSources[id]?.takeIf 
 /** Orbit apps are ones the user added on purpose, so the other-stores filter never drops them. */
 fun isManaged(id: String, s: Settings) = s.appManage[id] ?: (Orbit.owns(id) || !(s.skipOtherStores && otherStore(id, s) != null))
 
-fun availableUpdates(apps: List<AppItem>, s: Settings, now: Long) = apps.filter { a ->
-    val inst = s.installedVersions[a.id]
-    !inst.isNullOrEmpty() && isManaged(a.id, s) && hasAvailableUpdate(a, inst, s.streamOf(a.id), s.installedBuilds[a.id]) && !isUpdateIgnored(a, s, now)
+val PC_OS_FILTERS = listOf("All", "Windows", "macOS", "Linux")
+
+fun matchesPcOs(app: AppItem, os: String): Boolean {
+    if (os == "All" || app.platform != Platform.PC) return true
+    val hay = buildString {
+        append(app.downloadUrl).append(' ')
+        app.variants.forEach { append(it.arch).append(' ').append(it.name.orEmpty()).append(' ').append(it.url).append(' ') }
+        app.tags.forEach { append(it).append(' ') }
+    }.lowercase()
+    return when (os) {
+        "Windows" -> listOf(".exe", ".msi", ".msix", "win32", "win64", "windows").any { it in hay }
+        "macOS" -> listOf(".dmg", ".pkg", "macos", "osx", "darwin").any { it in hay }
+        "Linux" -> listOf(".appimage", ".deb", ".rpm", ".flatpak", ".snap", ".tar.gz", ".tar.xz", "linux").any { it in hay }
+        else -> true
+    }
+}
+
+fun availableUpdates(apps: List<AppItem>, s: Settings, now: Long): List<AppItem> {
+    val raw = apps.filter { a ->
+        if (TRACK_ONLY_TAG in a.tags || a.id in s.hiddenApps) return@filter false
+        val inst = s.installedVersions[a.id]
+        !inst.isNullOrEmpty() && isManaged(a.id, s) && hasAvailableUpdate(a, inst, s.streamFor(a), s.installedBuilds[a.id]) && !isUpdateIgnored(a, s, now)
+    }
+    // One update per package. When the same install is both a catalog app and an Orbit entry, the
+    // Orbit one wins: the user added it on purpose, and the Orbit tab lists updates by Orbit id, so
+    // keeping the catalog copy made the update invisible there while a tracker following only the
+    // user's source showed it at once.
+    val byPkg = LinkedHashMap<String, AppItem>()
+    for (a in raw) {
+        val k = normalizePackageName(a.packageName).ifEmpty { a.id }
+        val prev = byPkg[k]
+        if (prev == null || (!Orbit.owns(prev.id) && Orbit.owns(a.id))) byPkg[k] = a
+    }
+    return byPkg.values.toList()
+}
+
+/** The API address of one file inside a GitHub release payload. Private repos serve this, not the public download link. */
+fun githubAssetApiUrl(root: kotlinx.serialization.json.JsonElement, fileName: String): String? {
+    val o = root as? kotlinx.serialization.json.JsonObject ?: return null
+    val want = java.net.URLDecoder.decode(fileName.substringBefore('?').substringAfterLast('/').replace("+", "%2B"), "UTF-8").lowercase()
+    if (want.isEmpty()) return null
+    return (o["assets"] as? kotlinx.serialization.json.JsonArray).orEmpty().firstNotNullOfOrNull { e ->
+        val a = e as? kotlinx.serialization.json.JsonObject ?: return@firstNotNullOfOrNull null
+        val n = (a["name"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+        if (n.equals(want, true)) (a["url"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.startsWith("http") } else null
+    }
 }
 // endregion
 
@@ -96,41 +285,68 @@ fun availableUpdates(apps: List<AppItem>, s: Settings, now: Long) = apps.filter 
 enum class Clash { INSTALLED, HIDDEN, SYSTEM }
 
 private const val HIDDEN_SPOTS = "Secure Folder, a Work profile, Dual apps or Second space"
+private fun hiddenSpots(ctx: Context) = ctx.getString(R.string.logic_hidden_spots)
 
-fun clashText(c: Clash, name: String): Pair<String, String> = when (c) {
-    Clash.INSTALLED -> "This won't install over your $name" to
-        "The $name on your phone came from somewhere else, like Play Store or a different mod. Android only lets an app be replaced by a copy from the same maker, and this one is from a different maker.\n\n" +
-        "Fix: uninstall your current $name, then install this one. Back up anything important first: uninstalling deletes the app's data."
-    Clash.HIDDEN -> "A hidden copy of $name is blocking this" to
-        "$name is gone from your home screen, but a copy is still on this phone: in $HIDDEN_SPOTS, or left behind by an uninstall that kept its data. That copy is from a different maker, so Android refuses this one.\n\n" +
-        "Fix: uninstall $name from there too (open Secure Folder or the other profile, then Settings, Apps, $name, Uninstall). Then try again."
-    Clash.SYSTEM -> "$name came with your phone" to
-        "$name is built into your phone, and Android only accepts updates for it from the phone maker. A modded copy can't replace it, even after removing it with Debloat.\n\n" +
-        "Fix: pick a version of the mod that installs as a separate app (often called non-root), or use root."
+fun isVersionCodeDowngrade(archiveCode: Long, installedCode: Long?): Boolean =
+    installedCode != null && archiveCode > 0L && archiveCode < installedCode
+
+fun clashText(ctx: Context, c: Clash, name: String): Pair<String, String> = when (c) {
+    Clash.INSTALLED -> ctx.getString(R.string.logic_clash_installed_title, name) to
+        ctx.getString(R.string.logic_clash_installed_body, name)
+    Clash.HIDDEN -> ctx.getString(R.string.logic_clash_hidden_title, name) to
+        ctx.getString(R.string.logic_clash_hidden_body, name, hiddenSpots(ctx))
+    Clash.SYSTEM -> ctx.getString(R.string.logic_clash_system_title, name) to
+        ctx.getString(R.string.logic_clash_system_body, name)
 }
 
 /** Turns pm, adb and PackageInstaller failures into a title and a plain explanation. */
 fun installFailureText(msg: String?, name: String): Pair<String, String> {
-    val m = msg.orEmpty(); val l = m.lowercase()
+    val m = (msg ?: "").trim(); val l = m.lowercase()
     fun has(vararg k: String) = k.any { it.lowercase() in l }
     return when {
         has("UPDATE_INCOMPATIBLE", "signatures do not match", "SHARED_USER_INCOMPATIBLE", "INCONSISTENT_CERTIFICATES") -> "$name could not be installed" to
-            "Another copy of $name on this phone is from a different maker (like Play Store or another mod), and Android won't put this one over it.\n\n" +
-            "Fix: uninstall the current $name. Already did? A hidden copy may still be in $HIDDEN_SPOTS. Remove it there too, then try again."
+            "Another copy of $name on this phone is from a different maker (like Play Store or another mod), and Android won't put this one over it.\n\nFix: uninstall the current $name. Already did? A hidden copy may still be in $HIDDEN_SPOTS. Remove it there too, then try again."
         has("VERSION_DOWNGRADE") -> "Your $name is newer" to "The $name on your phone is a newer version than this one, and Android won't go back to an older version. Uninstall it first if you really want this one."
         has("INSUFFICIENT_STORAGE", "not enough space") -> "Phone storage is full" to "There isn't enough free space to install $name. Delete a few things and try again."
         has("OLDER_SDK", "requires newer sdk") -> "Your Android is too old for this" to "This $name needs a newer Android version than your phone has."
         has("NO_MATCHING_ABIS", "CPU_ABI") -> "Wrong build for your phone" to "This $name was built for a different phone processor. Pick another architecture on the app page."
-        has("DUPLICATE_PERMISSION", "CONFLICTING_PROVIDER", "DUPLICATE_PACKAGE") -> "Another app is in the way" to
-            "Another installed app already uses a part $name needs, usually a different version of the same mod. Uninstall that one first."
-        has("USER_RESTRICTED") -> "Your phone blocked the install" to
-            "A phone setting stopped it. On Xiaomi, turn on \"Install via USB\" in Developer options. Work or parental rules can block installs too."
+        has("DUPLICATE_PERMISSION", "CONFLICTING_PROVIDER", "DUPLICATE_PACKAGE") -> "Another app is in the way" to "Another installed app already uses a part $name needs, usually a different version of the same mod. Uninstall that one first."
+        has("USER_RESTRICTED") -> "Your phone blocked the install" to "A phone setting stopped it. On Xiaomi, turn on \"Install via USB\" in Developer options. Work or parental rules can block installs too."
         has("VERIFICATION_FAILURE", "ABORTED", "VERIFICATION_TIMEOUT") -> "Android's security check stopped it" to "Play Protect or your phone's own scanner blocked $name. You can try again and choose Install anyway if it asks."
         has("PARSE", "CORRUPT", "invalid", "INVALID_APK") -> "The file is damaged" to "The downloaded file isn't a working app. Delete it and download again."
+        has("stream closed", "stream error", "broken pipe") -> "The install connection dropped" to "The APK for $name is still saved. The silent install closed before Android finished reading the file.\n\nFix: install it with the system installer. The saved file is used, so it is not downloaded again."
         has("Shizuku") -> "Shizuku isn't ready" to "The silent install needs Shizuku running and allowed. Open Shizuku, start it, then try again."
         else -> "$name could not be installed" to (Regex("INSTALL_[A-Z_]+").find(m)?.value?.let { "Android said: $it" } ?: m.ifBlank { "Android did not say why." }).take(200)
     }
 }
+
+fun installFailureText(ctx: Context, msg: String?, name: String): Pair<String, String> {
+    val m = msg.orEmpty(); val l = m.lowercase()
+    fun has(vararg k: String) = k.any { it.lowercase() in l }
+    return when {
+        has("UPDATE_INCOMPATIBLE", "signatures do not match", "SHARED_USER_INCOMPATIBLE", "INCONSISTENT_CERTIFICATES") -> ctx.getString(R.string.logic_fail_could_not_install, name) to
+            ctx.getString(R.string.logic_fail_signer_body, name, hiddenSpots(ctx))
+        has("VERSION_DOWNGRADE") -> ctx.getString(R.string.logic_fail_downgrade_title, name) to ctx.getString(R.string.logic_fail_downgrade_body, name)
+        has("INSUFFICIENT_STORAGE", "not enough space") -> ctx.getString(R.string.logic_fail_storage_title) to ctx.getString(R.string.logic_fail_storage_body, name)
+        has("OLDER_SDK", "requires newer sdk") -> ctx.getString(R.string.logic_fail_old_android_title) to ctx.getString(R.string.logic_fail_old_android_body, name)
+        has("NO_MATCHING_ABIS", "CPU_ABI") -> ctx.getString(R.string.logic_fail_abi_title) to ctx.getString(R.string.logic_fail_abi_body, name)
+        has("DUPLICATE_PERMISSION", "CONFLICTING_PROVIDER", "DUPLICATE_PACKAGE") -> ctx.getString(R.string.logic_fail_conflict_title) to
+            ctx.getString(R.string.logic_fail_conflict_body, name)
+        has("USER_RESTRICTED") -> ctx.getString(R.string.logic_fail_restricted_title) to
+            ctx.getString(R.string.logic_fail_restricted_body)
+        has("VERIFICATION_FAILURE", "ABORTED", "VERIFICATION_TIMEOUT") -> ctx.getString(R.string.logic_fail_verify_title) to ctx.getString(R.string.logic_fail_verify_body, name)
+        has("PARSE", "CORRUPT", "invalid", "INVALID_APK") -> ctx.getString(R.string.logic_fail_damaged_title) to ctx.getString(R.string.logic_fail_damaged_body)
+        has("stream closed", "stream error", "broken pipe") -> ctx.getString(R.string.logic_fail_stream_closed_title) to ctx.getString(R.string.logic_fail_stream_closed_body, name)
+        has("Shizuku") -> ctx.getString(R.string.logic_fail_shizuku_title) to ctx.getString(R.string.logic_fail_shizuku_body)
+        else -> ctx.getString(R.string.logic_fail_could_not_install, name) to (Regex("INSTALL_[A-Z_]+").find(m)?.value?.let { ctx.getString(R.string.logic_fail_android_said, it) } ?: m.ifBlank { ctx.getString(R.string.logic_fail_no_reason) }).take(200)
+    }
+}
+
+/** Android failure codes that [installFailureText] explains. They must reach the user, not be treated as a cancelled install that only needs a re-check. */
+fun isActionableInstallFailure(msg: String): Boolean = listOf(
+    "NO_MATCHING_ABIS", "CPU_ABI", "VERSION_DOWNGRADE", "INSUFFICIENT_STORAGE", "OLDER_SDK",
+    "DUPLICATE_PERMISSION", "DUPLICATE_PACKAGE", "CONFLICTING_PROVIDER", "USER_RESTRICTED",
+).any { it in msg }
 // endregion
 
 fun sanitizeDownloadUrl(url: String?): String {
@@ -142,7 +358,7 @@ fun sanitizeDownloadUrl(url: String?): String {
 // region deep links
 object Share {
     const val BADGE_BASE = "https://rookieenough.github.io/Orion-Data"
-    const val BADGE_IMG = "https://raw.githubusercontent.com/RookieEnough/Orion-Store/refs/heads/main/assets/orion-badge.png"
+    const val BADGE_IMG = "https://raw.githubusercontent.com/RookieEnough/Orion-Store/main/assets/orion-badge.png"
     fun deepLink(id: String) = "orionstore://app/${enc(id)}"
     /** Short and clean: the page reads only the id. redirect.html stays up for old links. */
     fun webLink(id: String) = "$BADGE_BASE/app/?id=${enc(id)}"
@@ -155,64 +371,145 @@ object Share {
 private val NON_ALNUM = Regex("[^a-z0-9\\s]+"); private val SPACES = Regex("\\s+")
 private fun norm(v: String) = v.lowercase().replace(NON_ALNUM, " ").replace(SPACES, " ").trim()
 
-private class Preset(val id: String, val label: String, val icon: String, val accent: String, val gradient: List<String>, raw: List<String>, keywords: List<String>) {
-    val names = setOf(norm(label), norm(id)); val raw = raw.map(::norm).toSet(); val keys = keywords.map(::norm)
+/** Maps category aliases/typos onto canonical catalog categories so filter pills and cards stay disjoint without duplicate buckets. */
+fun canonicalCategory(raw: String): String = when (norm(raw)) {
+    "utilities", "utility" -> "Utility"
+    "media", "streaming" -> "Media"
+    "productivity" -> "Productivity"
+    "music" -> "Music"
+    "customization" -> "Customization"
+    "privacy" -> "Privacy"
+    "social" -> "Social"
+    "developer", "development" -> "Development"
+    "reading" -> "Reading"
+    "games" -> "Games"
+    "anime" -> "Anime"
+    "health" -> "Health"
+    "educational", "education" -> "Education"
+    "browsers" -> "Browsers"
+    "tv" -> "TV"
+    else -> raw.trim().ifEmpty { "Utility" }
 }
-/** An app's normalized category, tags and search text, built once per app instance and cached, so category filters stay cheap enough for the main thread. */
+
+private class CategoryStyle(val id: String, val label: String, val icon: String, val accent: String, val gradient: List<String>)
+/** An app's normalized canonical category, explicit tags and search text, built once per app instance and cached. */
 private class Normed(val src: AppItem) {
     private val a get() = src
-    val cat = norm(a.category); val tags = a.tags.map(::norm)
-    /** Padded with spaces so keywords match whole words: "track" must not pull in every "tracker". */
-    val hay by lazy { " " + norm((listOf(a.name, a.description, a.author, a.category) + a.tags).joinToString(" ")) + " " }
+    val cat = norm(canonicalCategory(a.category))
+    val rawCat = norm(a.category)
+    val tags = a.tags.map(::norm)
+    /** Padded with spaces so whole-word checks never split subwords. */
+    val hay by lazy { " " + norm("${a.name} ${a.description} ${a.tags.joinToString(" ")}") + " " }
 }
 
-private val PRESETS = listOf(
-    Preset("music", "Music", "fa-headphones", "#f472b6", listOf("#ec4899", "#8b5cf6"), emptyList(), listOf("music", "song", "songs", "album", "albums", "listen", "radio", "deezer", "scrobble")),
-    Preset("movies", "Movies", "fa-film", "#fb923c", listOf("#f97316", "#ef4444"), emptyList(), listOf("movie", "movies", "video", "videos", "watch", "stream", "streaming", "netflix", "prime video", "hulu", "youtube")),
-    Preset("anime", "Anime", "fa-dragon", "#a78bfa", listOf("#8b5cf6", "#ec4899"), emptyList(), listOf("anime", "manga", "anilist", "komikku")),
-    Preset("health", "Health", "fa-heart-pulse", "#34d399", listOf("#10b981", "#14b8a6"), emptyList(), listOf("health", "fitness", "workout", "habit", "meditation", "wellness")),
-    Preset("privacy", "Privacy", "fa-user-shield", "#2dd4bf", listOf("#14b8a6", "#06b6d4"), listOf("Privacy"), listOf("privacy", "private", "security", "secure", "encrypt", "encrypted", "authenticator", "2fa", "totp", "backup")),
-    Preset("social", "Social", "fa-comments", "#60a5fa", listOf("#3b82f6", "#6366f1"), listOf("Social"), listOf("social", "community", "chat", "friends", "messaging", "anilist")),
-    Preset("developer", "Developer", "fa-code", "#f59e0b", listOf("#f59e0b", "#f97316"), listOf("Development"), listOf("developer", "development", "code", "coding", "ide", "studio", "terminal", "debug")),
-    Preset("reading", "Reading", "fa-book-open", "#22c55e", listOf("#22c55e", "#84cc16"), emptyList(), listOf("reader", "reading", "book", "books", "comic", "manga", "novel")),
-    Preset("productivity", "Productivity", "fa-briefcase", "#06b6d4", listOf("#06b6d4", "#3b82f6"), emptyList(), listOf("productivity", "workflow", "organize", "organise", "notes", "tasks", "todo", "calendar")),
-    Preset("utilities", "Utilities", "fa-toolbox", "#94a3b8", listOf("#475569", "#0f172a"), listOf("Utility", "Utilities"), listOf("utility", "tools", "tool", "wallpaper", "download", "manager", "launcher", "offline")),
-)
+private val CATEGORY_STYLES = listOf(
+    CategoryStyle("utility", "Utility", "fa-toolbox", "#94a3b8", listOf("#475569", "#0f172a")),
+    CategoryStyle("media", "Media", "fa-film", "#fb923c", listOf("#f97316", "#ef4444")),
+    CategoryStyle("productivity", "Productivity", "fa-briefcase", "#06b6d4", listOf("#06b6d4", "#3b82f6")),
+    CategoryStyle("music", "Music", "fa-headphones", "#f472b6", listOf("#ec4899", "#8b5cf6")),
+    CategoryStyle("customization", "Customization", "fa-wand-magic-sparkles", "#c084fc", listOf("#a855f7", "#6366f1")),
+    CategoryStyle("privacy", "Privacy", "fa-user-shield", "#2dd4bf", listOf("#14b8a6", "#06b6d4")),
+    CategoryStyle("social", "Social", "fa-comments", "#60a5fa", listOf("#3b82f6", "#6366f1")),
+    CategoryStyle("development", "Development", "fa-code", "#f59e0b", listOf("#f59e0b", "#f97316")),
+    CategoryStyle("reading", "Reading", "fa-book-open", "#22c55e", listOf("#22c55e", "#84cc16")),
+    CategoryStyle("games", "Games", "fa-gamepad", "#f43f5e", listOf("#e11d48", "#be123c")),
+    CategoryStyle("anime", "Anime", "fa-dragon", "#a78bfa", listOf("#8b5cf6", "#ec4899")),
+    CategoryStyle("health", "Health", "fa-heart-pulse", "#34d399", listOf("#10b981", "#14b8a6")),
+    CategoryStyle("education", "Education", "fa-graduation-cap", "#38bdf8", listOf("#0284c7", "#2563eb")),
+    CategoryStyle("browsers", "Browsers", "fa-globe", "#818cf8", listOf("#6366f1", "#4f46e5")),
+).associateBy { it.id }
 
-private fun findPreset(label: String) = norm(label).let { l -> PRESETS.firstOrNull { l in it.names } }
-private fun matches(n: Normed, p: Preset) = n.cat in p.raw || n.tags.any { it in p.names } || n.hay.let { h -> p.keys.any { " $it " in h } }
+private val LEGACY_MOVIE_KEYWORDS = listOf("movie", "movies", "film", "cinema", "video", "videos", "watch", "netflix", "twitch", "youtube", "streamflix")
 
 private val normCache = java.util.concurrent.ConcurrentHashMap<String, Normed>()
 private fun normed(a: AppItem) = normCache[a.id]?.takeIf { it.src === a } ?: Normed(a).also { normCache[a.id] = it }
 
-/** Category test with the label normalized and its preset looked up once, not once per app. */
+/** Filters strictly by canonical category (or explicit tag) so Music apps and unrelated utilities never leak across category pills. */
 fun categoryFilter(category: String): (AppItem) -> Boolean {
     if (category.isEmpty() || category == "All") return { true }
-    val c = norm(category); val preset = findPreset(category)
-    return { a -> val n = normed(a); n.cat == c || c in n.tags || (preset != null && matches(n, preset)) }
+    val rawNorm = norm(category)
+    if (rawNorm == "movies") {
+        // Legacy "Movies" saved state/deep link: strictly scoped to Media/Movies/Streaming video apps, never Music or Utilities
+        return { a ->
+            val n = normed(a)
+            n.rawCat == "movies" || "movies" in n.tags ||
+                (n.cat == "media" && n.hay.let { h -> LEGACY_MOVIE_KEYWORDS.any { " $it " in h } })
+        }
+    }
+    val canonicalNorm = norm(canonicalCategory(category))
+    return { a ->
+        val n = normed(a)
+        n.cat == canonicalNorm || n.rawCat == rawNorm || canonicalNorm in n.tags || rawNorm in n.tags
+    }
 }
 
 fun appMatchesCategoryFilter(a: AppItem, category: String) = categoryFilter(category)(a)
 
 fun homepageCategoryCards(apps: List<AppItem>, limit: Int = 10): List<CategoryCard> {
-    val normed = apps.map(::normed)
-    val preset = PRESETS.map { p -> CategoryCard(p.id, p.label, p.icon, normed.count { matches(it, p) }, p.accent, p.gradient) }
-        .filter { it.count > 0 }.sortedWith(compareByDescending<CategoryCard> { it.count }.thenComparator { a, b -> collator.compare(a.label, b.label) })
-    val existing = preset.map { norm(it.label) }.toSet()
-    val counts = normed.groupingBy { it.cat }.eachCount()
-    val raw = apps.map { it.category }.distinct().map { c -> c to (counts[norm(c)] ?: 0) }
-        .filter { (c, n) -> n > 0 && norm(c) !in existing }
-        .sortedWith(compareByDescending<Pair<String, Int>> { it.second }.thenComparator { a, b -> collator.compare(a.first, b.first) })
-        .map { (c, n) ->
-            val k = norm(c)
-            CategoryCard("raw-${k.replace(SPACES, "-")}", c, if ("social" in k) "fa-comments" else if ("media" in k) "fa-photo-film" else "fa-layer-group", n, "#64748b", listOf("#334155", "#0f172a"))
+    val counts = apps.groupingBy { canonicalCategory(it.category) }.eachCount()
+    return counts.entries
+        .filter { (cat, count) -> count > 0 && !cat.equals("All", ignoreCase = true) }
+        .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenComparator { a, b -> collator.compare(a.key, b.key) })
+        .map { (cat, count) ->
+            val key = norm(cat)
+            val style = CATEGORY_STYLES[key]
+            if (style != null) {
+                CategoryCard(style.id, cat, style.icon, count, style.accent, style.gradient)
+            } else {
+                CategoryCard("raw-${key.replace(SPACES, "-")}", cat, if ("social" in key) "fa-comments" else if ("media" in key) "fa-photo-film" else "fa-layer-group", count, "#64748b", listOf("#334155", "#0f172a"))
+            }
         }
-    return (preset + raw).take(limit)
+        .take(limit)
+}
+
+private val CATEGORY_STRINGS = mapOf(
+    "all" to R.string.cat_all,
+    "anime" to R.string.cat_anime,
+    "automation" to R.string.cat_automation,
+    "browsers" to R.string.cat_browsers,
+    "communication" to R.string.cat_communication,
+    "customization" to R.string.cat_customization,
+    "developer" to R.string.cat_developer,
+    "development" to R.string.cat_development,
+    "education" to R.string.cat_education,
+    "educational" to R.string.cat_educational,
+    "entertainment" to R.string.cat_entertainment,
+    "files" to R.string.cat_files,
+    "finance" to R.string.cat_finance,
+    "games" to R.string.cat_games,
+    "health" to R.string.cat_health,
+    "lifestyle" to R.string.cat_lifestyle,
+    "media" to R.string.cat_media,
+    "movies" to R.string.cat_movies,
+    "music" to R.string.cat_music,
+    "navigation" to R.string.cat_navigation,
+    "network" to R.string.cat_network,
+    "news" to R.string.cat_news,
+    "photography" to R.string.cat_photography,
+    "privacy" to R.string.cat_privacy,
+    "productivity" to R.string.cat_productivity,
+    "reading" to R.string.cat_reading,
+    "security" to R.string.cat_security,
+    "social" to R.string.cat_social,
+    "system" to R.string.cat_system,
+    "tools" to R.string.cat_tools,
+    "utilities" to R.string.cat_utilities,
+    "utility" to R.string.cat_utility,
+)
+
+/** Localized display label for standard store categories while keeping filter keys canonical. */
+fun localizedCategory(ctx: Context?, raw: String): String {
+    if (ctx == null || raw.isBlank()) return raw
+    return CATEGORY_STRINGS[raw.trim().lowercase()]?.let { ctx.getString(it) } ?: raw
 }
 
 fun availableFilterCategories(apps: List<AppItem>): List<String> {
-    val all = listOf("All") + homepageCategoryCards(apps, 12).map { it.label } + apps.map { it.category }.distinct().sortedWith(collator)
-    return all.distinctBy(::norm)
+    val counts = apps.groupingBy { canonicalCategory(it.category) }.eachCount()
+    val ordered = counts.entries
+        .filter { (cat, count) -> count > 0 && !cat.equals("All", ignoreCase = true) }
+        .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenComparator { a, b -> collator.compare(a.key, b.key) })
+        .map { it.key }
+    return (listOf("All") + ordered).distinctBy(::norm)
 }
 // endregion
 
@@ -222,17 +519,17 @@ enum class Arch { ARM64, ARMv7, x64, x86, Universal, Unknown }
 fun normalizeArch(arch: String?): Arch {
     val l = arch?.lowercase()?.trim() ?: return Arch.Unknown
     return when {
-        "arm64" in l || "aarch64" in l || "v8a" in l -> Arch.ARM64
-        "armeabi" in l || "armv7" in l || "v7a" in l || l == "arm" -> Arch.ARMv7
-        "x86_64" in l || "x64" in l || "amd64" in l -> Arch.x64
+        "arm64" in l || "aarch64" in l || "v8a" in l || "armv8" in l || "arm-v8" in l || "arm8" in l -> Arch.ARM64
+        "armeabi" in l || "armv7" in l || "arm-v7" in l || "arm7" in l || "v7a" in l || l == "arm" -> Arch.ARMv7
+        "x86_64" in l || "x86-64" in l || "x64" in l || "amd64" in l -> Arch.x64
         "x86" in l || "i386" in l || "i686" in l -> Arch.x86
-        "universal" in l || "all" in l || l == "any" -> Arch.Universal
+        "universal" in l || "all" in l || l == "any" || "tv" in l -> Arch.Universal
         else -> Arch.Unknown
     }
 }
 
 fun friendlyArch(arch: String) = when (normalizeArch(arch)) {
-    Arch.ARM64 -> "ARM64 (64-bit)"; Arch.ARMv7 -> "ARMv7 (32-bit)"; Arch.x64 -> "x86_64 (64-bit)"; Arch.x86 -> "x86 (32-bit)"
+    Arch.ARM64 -> "ARMv8a (64-bit)"; Arch.ARMv7 -> "ARMv7a (32-bit)"; Arch.x64 -> "x86_64 (64-bit)"; Arch.x86 -> "x86 (32-bit)"
     Arch.Universal -> "Universal"; Arch.Unknown -> arch.uppercase().ifEmpty { "Unknown" }
 }
 
@@ -246,10 +543,118 @@ fun archCompat(variant: String, device: String, abis: List<String>): Pair<Boolea
     if ((d == Arch.ARM64 && v == Arch.ARMv7) || (d == Arch.x64 && v == Arch.x86)) return true to false
     return false to false
 }
+
+private val PKG_EXT = Regex("""\.(apk|apks|xapk|apkm)$""", RegexOption.IGNORE_CASE)
+private val NON_PKG_EXT = Regex("""\.(?=[^.]*[a-z])[a-z0-9]{1,8}$""", RegexOption.IGNORE_CASE)
+private val ARCH_KEYWORDS = listOf(
+    "arm64", "aarch64", "armv8", "arm-v8", "arm8", "v8a",
+    "armv7", "arm-v7", "arm7", "armeabi", "v7a",
+    "x86_64", "x86-64", "x64", "amd64", "x86", "i386", "i686",
+    "universal", "android-tv", "androidtv", "atv", "tv", "release", "debug", "beta", "nightly"
+)
+private val ARCH_KW_REGEX = Regex("""(?:^|[-_.\s])(${ARCH_KEYWORDS.joinToString("|") { Regex.escape(it) }})(?=$|[-_.\s])""", RegexOption.IGNORE_CASE)
+
+/** Filters out checksums, signatures, metadata and non-Android assets from variant pickers while keeping extensionless redirect links. */
+fun isInstallableVariant(v: AppVariant): Boolean {
+    val clean = v.name.ifBlank { v.url }.substringBefore('?').substringBefore('#').trimEnd('/')
+        .let { if (it.lowercase().endsWith("/download")) it.dropLast(9) else it }
+    val leaf = clean.substringAfterLast('/').trim()
+    if (leaf.isEmpty()) return true
+    return PKG_EXT.containsMatchIn(leaf) || !NON_PKG_EXT.containsMatchIn(leaf)
+}
+
+private val VARIANT_TOKEN = Regex("""[^-_. ]+""")
+
+private fun variantStem(v: AppVariant): String =
+    v.name.ifBlank { v.url.substringBefore('?').substringBefore('#').substringAfterLast('/') }
+        .replace(Regex("""\.(apk[sm]?|xapk)$""", RegexOption.IGNORE_CASE), "")
+
+private fun baseVariantArchLabel(v: AppVariant): String {
+    val raw = v.name.ifBlank { v.url.substringBefore('?').substringBefore('#').substringAfterLast('/') }
+    val arch = if (v.name.isNotBlank()) {
+        CatalogProcessor.determineArch(v.name)
+    } else if (raw.isNotBlank() && ("." in raw || CatalogProcessor.determineArch(raw) != "Universal")) {
+        CatalogProcessor.determineArch(raw)
+    } else {
+        v.arch
+    }
+    val chosen = if (v.name.isBlank() && arch == "Universal" && v.arch in setOf("ARM64", "ARMv8a", "ARMv7", "ARMv7a", "TV")) v.arch else arch
+    return when {
+        "tv" in chosen.lowercase() -> "TV"
+        normalizeArch(chosen) == Arch.ARM64 -> "ARMv8a"
+        normalizeArch(chosen) == Arch.ARMv7 -> "ARMv7a"
+        else -> "Universal"
+    }
+}
+
+private fun variantDisambiguator(v: AppVariant, siblings: List<AppVariant>): String? {
+    val stems = siblings.map(::variantStem)
+    val tokenized = stems.map { VARIANT_TOKEN.findAll(it).toList() }
+    val minLen = tokenized.minOfOrNull { it.size } ?: 0
+    var prefixCount = 0
+    while (prefixCount < minLen && tokenized.all { it[prefixCount].value == tokenized[0][prefixCount].value }) {
+        prefixCount++
+    }
+    val remainings = tokenized.map { it.drop(prefixCount) }
+    val minRem = remainings.minOfOrNull { it.size } ?: 0
+    var suffixCount = 0
+    while (suffixCount < minRem && remainings.all {
+        it[it.size - 1 - suffixCount].value == remainings[0][remainings[0].size - 1 - suffixCount].value
+    }) {
+        suffixCount++
+    }
+    fun flavorAt(idx: Int): String {
+        val tokens = tokenized[idx]
+        val end = tokens.size - suffixCount
+        return if (end > prefixCount) {
+            stems[idx].substring(tokens[prefixCount].range.first, tokens[end - 1].range.last + 1).trim('-', '_', '.', ' ')
+        } else {
+            "default"
+        }
+    }
+    val myIdx = siblings.indexOfFirst { it === v }.takeIf { it >= 0 }
+        ?: siblings.indexOfFirst { it == v }.takeIf { it >= 0 }
+        ?: return null
+    val rawFlavors = siblings.indices.map(::flavorAt)
+    val myFlavor = rawFlavors[myIdx]
+    if (rawFlavors.count { it == myFlavor } > 1) {
+        val hosts = siblings.map { runCatching { URI(it.url).host?.removePrefix("www.").orEmpty() }.getOrDefault("") }
+        val h = hosts[myIdx]
+        if (h.isNotBlank() && hosts.count { it == h } == 1) {
+            return if (myFlavor == "default" || rawFlavors.all { it == "default" }) h else "$myFlavor · $h"
+        }
+    }
+    return myFlavor
+}
+
+/** Strict variant display label: returns "ARMv7a", "ARMv8a", "TV", or "Universal", appending only the distinguishing build token when siblings collide. */
+fun variantLabel(v: AppVariant, all: List<AppVariant> = emptyList()): String {
+    val base = baseVariantArchLabel(v)
+    if (all.size <= 1) return base
+    val siblings = all.filter { baseVariantArchLabel(it) == base }
+    if (siblings.size <= 1) return base
+    val extra = variantDisambiguator(v, siblings)?.takeIf { it.isNotBlank() } ?: return base
+    return "$base · $extra"
+}
+
+/** Chooses the best installable variant for this device: locked preferred architecture first (when enabled and present),
+ *  then recommended ABI, then compatible ABI. */
+fun pickVariant(variants: List<AppVariant>, s: Settings, deviceArch: String, abis: List<String>): AppVariant? {
+    val pool = variants.filter(::isInstallableVariant).ifEmpty { variants }
+    if (pool.isEmpty()) return null
+    if (s.lockVariant && s.preferredVariant.isNotEmpty()) {
+        pool.firstOrNull { it.arch.equals(s.preferredVariant, true) }?.let { return it }
+    }
+    return pool.firstOrNull { archCompat(it.arch, deviceArch, abis).second }
+        ?: pool.firstOrNull { archCompat(it.arch, deviceArch, abis).first }
+        ?: pool.firstOrNull()
+}
 // endregion
 
 // region images
 val IMAGE_EXT = listOf(".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif", ".svg")
+
+fun isLocalMediaUri(url: String?): Boolean = url?.trim()?.let { it.startsWith("file:") || it.startsWith("/") } == true
 
 fun explainRejectedImageLink(url: String?): String? {
     val t = url?.trim().orEmpty()
@@ -260,10 +665,11 @@ fun explainRejectedImageLink(url: String?): String? {
     if (host.startsWith("private-user")) return "Private-user links are not accepted. Use a public image link."
     val ok = IMAGE_EXT.any { path.lowercase().endsWith(it) } ||
         (host.endsWith("googleusercontent.com") && path.startsWith("/play-lh")) ||
-        host == "raw.githubusercontent.com" || host == "camo.githubusercontent.com" ||
+        host == "raw.githubusercontent.com" || host == "camo.githubusercontent.com" || host == "user-images.githubusercontent.com" ||
+        ((host == "github.com" || host.endsWith(".github.com")) && path.startsWith("/user-attachments/assets/")) ||
         ((host.endsWith("gitlab.com") || host.endsWith("gitlab.io")) && "/-/raw/" in path) ||
         (host == "codeberg.org" && "/raw/branch/" in path)
-    return if (ok) null else "Only image links are accepted (jpg/png/webp/gif/bmp/avif/svg, Play Store scraped links, or raw GitHub/GitLab/Codeberg/Camo links)."
+    return if (ok) null else "Only image links are accepted (jpg/png/webp/gif/bmp/avif/svg, Play Store scraped links, or GitHub/GitLab/Codeberg image links)."
 }
 
 private val PLAY_SIZE = Regex("=[swh]\\d+"); private val PLAY_SIZE_TAIL = Regex("=[swh]\\d+[^/]*$")
@@ -297,42 +703,49 @@ private val COMMON_FIELDS = listOf(
     ChangeField("repoUrl", "Repository URL", "Main repository or website", "Source", "url"), ChangeField("githubRepo", "GitHub repository", "owner/repo or URL", "Source", "text"),
     ChangeField("gitlabRepo", "GitLab project", "Group/project or URL", "Source", "text"), ChangeField("codebergRepo", "Codeberg repository", "owner/repo or URL", "Source", "text"),
     ChangeField("officialSite", "Official website", "Product page", "Source", "url"), ChangeField("category", "Category", "Store category", "Catalog", "text"),
+    ChangeField("platform", "Platform", "Android, TV or PC", "Catalog", "text"),
 )
 fun changeFields(platform: String) = if (platform == Platform.ANDROID) COMMON_FIELDS + listOf(
     ChangeField("releaseKeyword", "Release asset keyword", "Unique APK filename word", "Android", "text"),
     ChangeField("packageName", "Android package name", "com.example.app", "Android", "text"),
 ) else COMMON_FIELDS
 
-fun currentFieldValue(app: AppItem, key: String): String = when (key) {
+fun currentFieldValue(ctx: Context, app: AppItem, key: String): String = when (key) {
     "screenshots" -> app.screenshots.joinToString("\n")
     else -> when (key) {
         "name" -> app.name; "author" -> app.author; "description" -> app.description; "icon" -> app.icon; "downloadUrl" -> app.downloadUrl
         "repoUrl" -> app.repoUrl; "githubRepo" -> app.githubRepo; "gitlabRepo" -> app.gitlabRepo; "codebergRepo" -> app.codebergRepo
-        "officialSite" -> app.officialSite; "category" -> app.category; "releaseKeyword" -> app.releaseKeyword; "packageName" -> app.packageName; else -> null
-    }?.takeIf { it.isNotEmpty() && it != "#" } ?: "None"
+        "officialSite" -> app.officialSite; "category" -> app.category; "platform" -> app.platform; "releaseKeyword" -> app.releaseKeyword; "packageName" -> app.packageName; else -> null
+    }?.takeIf { it.isNotEmpty() && it != "#" } ?: ctx.getString(R.string.field_none)
 }
 
-fun urlError(v: String): String {
+fun urlError(ctx: Context, v: String): String {
     val t = v.trim()
-    if (t.isEmpty()) return "Enter a valid URL."
-    val u = runCatching { URI(t) }.getOrNull()?.takeIf { it.scheme != null } ?: return "Use a valid http or https URL."
-    return if (u.scheme.lowercase() !in setOf("http", "https")) "Use an http or https URL." else if (u.host.isNullOrEmpty()) "Use a valid http or https URL." else ""
+    if (t.isEmpty()) return ctx.getString(R.string.field_error_enter_valid_url)
+    val u = runCatching { URI(t) }.getOrNull()?.takeIf { it.scheme != null } ?: return ctx.getString(R.string.field_error_use_valid_http_url)
+    return if (u.scheme.lowercase() !in setOf("http", "https")) ctx.getString(R.string.field_error_use_http_url) else if (u.host.isNullOrEmpty()) ctx.getString(R.string.field_error_use_valid_http_url) else ""
 }
 
 fun splitUrls(v: String) = v.trim().split(Regex("\n|,")).map { it.trim() }.filter { it.isNotEmpty() }
 
-fun validateChange(f: ChangeField, v: String): String {
+fun validateChange(ctx: Context, f: ChangeField, v: String): String {
     val t = v.trim()
-    if (t.isEmpty()) return "Enter a corrected value."
-    if (f.kind == "url") return urlError(t)
-    if (f.kind == "urls") { val u = splitUrls(t); return if (u.isEmpty()) "Add at least one screenshot URL." else u.firstOrNull { urlError(it).isNotEmpty() }?.let(::urlError) ?: "" }
-    if (f.key == "packageName" && !Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$").matches(t)) return "Use a valid Android package name."
+    if (t.isEmpty()) return ctx.getString(R.string.field_error_enter_corrected_value)
+    if (f.kind == "url") return urlError(ctx, t)
+    if (f.kind == "urls") { val u = splitUrls(t); return if (u.isEmpty()) ctx.getString(R.string.field_error_add_screenshot_url) else u.firstOrNull { urlError(ctx, it).isNotEmpty() }?.let { urlError(ctx, it) } ?: "" }
+    if (f.key == "platform" && canonicalPlatform(t) == null) return ctx.getString(R.string.field_error_valid_platform)
+    if (f.key == "packageName" && !Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$").matches(t)) return ctx.getString(R.string.field_error_valid_package_name)
     return ""
 }
 
+/** Normalizes Android, TV, and PC platform names regardless of case or surrounding spaces. */
+fun canonicalPlatform(v: String) = listOf(Platform.ANDROID, Platform.TV, Platform.PC).firstOrNull { it.equals(v.trim(), true) }
+
 fun appUpdatePayloadJson(app: AppItem, field: String, value: Any): String {
     val v = if (value is List<*>) value.joinToString(",", "[", "]") { "\"${jsonEsc(it.toString())}\"" } else "\"${jsonEsc(value.toString())}\""
-    return "{\n  \"id\": \"${jsonEsc(app.id)}\",\n  \"platform\": \"${jsonEsc(app.platform)}\",\n  \"$field\": $v\n}"
+    // A platform change replaces the app's current platform field rather than emitting duplicate "platform" keys
+    val platformLine = if (field == "platform") "" else "  \"platform\": \"${jsonEsc(app.platform)}\",\n"
+    return "{\n  \"id\": \"${jsonEsc(app.id)}\",\n$platformLine  \"$field\": $v\n}"
 }
 private fun jsonEsc(s: String) = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
 
@@ -390,6 +803,7 @@ data class ForcedVm(
 private val FORCED_COPY = mapOf(
     "inactive" to listOf("Standby", "", "", "neutral"),
     "checking" to listOf("Checking", "Checking for the latest Orion build", "Reaching Orion Store to confirm the newest version.", "progress"),
+    "mobile_data_confirm" to listOf("Mobile data", "Download Orion update over mobile data?", "You're using mobile data. Download the latest Orion build now anyway?", "neutral"),
     "downloading" to listOf("Downloading", "Downloading the latest Orion build", "The update is being downloaded in the background.", "progress"),
     "download_failed" to listOf("Retry required", "The download needs another try", "Check your connection and retry the download.", "warning"),
     "ready_to_scan_or_install" to listOf("Ready", "The update is ready to install", "Review the next step, then install when you are ready.", "success"),
@@ -402,9 +816,50 @@ private val FORCED_COPY = mapOf(
     "installed" to listOf("Complete", "Orion Store is up to date", "Reopen Orion Store to continue with the new version.", "success"),
 )
 
-fun forcedVm(status: String, errorText: String?, statusText: String?, canScan: Boolean, canInstall: Boolean, exported: Boolean, exportPath: String?, scanProgress: Float, stats: VtStats?): ForcedVm {
+fun forcedVm(ctx: Context, status: String, errorText: String?, statusText: String?, canScan: Boolean, canInstall: Boolean, exported: Boolean, exportPath: String?, scanProgress: Float, stats: VtStats?, canDismiss: Boolean = false): ForcedVm {
+    val copy = when (status) {
+        "checking" -> listOf(ctx.getString(R.string.forced_eyebrow_checking), ctx.getString(R.string.forced_title_checking), ctx.getString(R.string.forced_body_checking), "progress")
+        "mobile_data_confirm" -> listOf(ctx.getString(R.string.forced_eyebrow_mobile), ctx.getString(R.string.forced_title_mobile), ctx.getString(R.string.forced_body_mobile), "neutral")
+        "downloading" -> listOf(ctx.getString(R.string.forced_eyebrow_downloading), ctx.getString(R.string.forced_title_downloading), ctx.getString(R.string.forced_body_downloading), "progress")
+        "download_failed" -> listOf(ctx.getString(R.string.forced_eyebrow_failed), ctx.getString(R.string.forced_title_failed), ctx.getString(R.string.forced_body_failed), "warning")
+        "ready_to_scan_or_install" -> listOf(ctx.getString(R.string.forced_eyebrow_ready), ctx.getString(R.string.forced_title_ready), ctx.getString(R.string.forced_body_ready), "success")
+        "byok_required" -> listOf(ctx.getString(R.string.forced_eyebrow_byok), ctx.getString(R.string.forced_title_byok), ctx.getString(R.string.forced_body_byok), "warning")
+        "scanning" -> listOf(ctx.getString(R.string.forced_eyebrow_scanning), ctx.getString(R.string.forced_title_scanning), ctx.getString(R.string.forced_body_scanning), "progress")
+        "scan_complete" -> listOf(ctx.getString(R.string.forced_eyebrow_scan_complete), ctx.getString(R.string.forced_title_scan_complete), ctx.getString(R.string.forced_body_scan_complete), "success")
+        "installing" -> listOf(ctx.getString(R.string.forced_eyebrow_installing), ctx.getString(R.string.forced_title_installing), ctx.getString(R.string.forced_body_installing), "progress")
+        "install_failed" -> listOf(ctx.getString(R.string.forced_eyebrow_install_failed), ctx.getString(R.string.forced_title_install_failed), ctx.getString(R.string.forced_body_install_failed), "warning")
+        "export_ready" -> listOf(ctx.getString(R.string.forced_eyebrow_export_ready), ctx.getString(R.string.forced_title_export_ready), ctx.getString(R.string.forced_body_export_ready), "success")
+        "installed" -> listOf(ctx.getString(R.string.forced_eyebrow_installed), ctx.getString(R.string.forced_title_installed), ctx.getString(R.string.forced_body_installed), "success")
+        else -> listOf(ctx.getString(R.string.forced_eyebrow_inactive), "", "", "neutral")
+    }
+    val actions = buildList {
+        if (status == "mobile_data_confirm") {
+            add(ForcedAction("confirm-mobile", ctx.getString(R.string.forced_action_confirm_mobile), "primary"))
+            add(ForcedAction("retry-wifi", ctx.getString(R.string.forced_action_retry_wifi), "secondary"))
+            if (canDismiss) add(ForcedAction("wait-wifi", ctx.getString(R.string.forced_action_wait_wifi), "outline"))
+        }
+        if (status == "download_failed") add(ForcedAction("retry", ctx.getString(R.string.forced_action_retry), "primary"))
+        if (status == "byok_required") add(ForcedAction("install", ctx.getString(R.string.forced_action_skip_scan), "secondary"))
+        if (status == "ready_to_scan_or_install" && canScan) add(ForcedAction("scan", ctx.getString(R.string.forced_action_scan), "secondary"))
+        if (status == "scan_complete" && stats != null) add(ForcedAction("open-report", ctx.getString(R.string.forced_action_report), "secondary"))
+        if (status in setOf("ready_to_scan_or_install", "scan_complete", "export_ready") && canInstall) add(ForcedAction("install", ctx.getString(R.string.logic_install_now), "primary"))
+        if (status == "install_failed") add(if (exported) ForcedAction("export", ctx.getString(R.string.forced_action_saved_dl), "outline", false) else ForcedAction("export", ctx.getString(R.string.forced_action_save_dl), "outline"))
+    }
+    return ForcedVm(
+        copy[0], copy[1], errorText?.ifEmpty { null } ?: statusText?.ifEmpty { null } ?: copy[2], copy[3], actions,
+        status in setOf("checking", "downloading", "scanning"), status != "inactive", status in setOf("install_failed", "download_failed", "export_ready"),
+        status == "export_ready" && !exportPath.isNullOrEmpty(), scanProgress.coerceIn(0f, 100f), stats?.verdict,
+    )
+}
+
+fun forcedVm(status: String, errorText: String?, statusText: String?, canScan: Boolean, canInstall: Boolean, exported: Boolean, exportPath: String?, scanProgress: Float, stats: VtStats?, canDismiss: Boolean = false): ForcedVm {
     val c = FORCED_COPY[status] ?: FORCED_COPY.getValue("inactive")
     val a = buildList {
+        if (status == "mobile_data_confirm") {
+            add(ForcedAction("confirm-mobile", "Download over mobile data", "primary"))
+            add(ForcedAction("retry-wifi", "Check Wi-Fi again", "secondary"))
+            if (canDismiss) add(ForcedAction("wait-wifi", "Wait for Wi-Fi", "outline"))
+        }
         if (status == "download_failed") add(ForcedAction("retry", "Retry download", "primary"))
         if (status == "byok_required") add(ForcedAction("install", "Skip scan & install", "secondary"))
         if (status == "ready_to_scan_or_install" && canScan) add(ForcedAction("scan", "Scan before install", "secondary"))
@@ -418,20 +873,52 @@ fun forcedVm(status: String, errorText: String?, statusText: String?, canScan: B
         status == "export_ready" && !exportPath.isNullOrEmpty(), scanProgress.coerceIn(0f, 100f), stats?.verdict,
     )
 }
+
+/** Deduplicates background auto-update results per app, keeping only the newest outcome for each appId. */
+fun mergeAutoLog(existing: List<AutoResult>, incoming: List<AutoResult>, max: Int = 30): List<AutoResult> {
+    val byApp = LinkedHashMap<String, AutoResult>()
+    for (r in existing + incoming) {
+        val prev = byApp[r.appId]
+        if (prev == null || r.at >= prev.at) byApp[r.appId] = r
+    }
+    return byApp.values.sortedBy { it.at }.takeLast(max)
+}
+
+/** Keeps the latest report per app and drops failures that are already installed, skipped, or no longer pending update. */
+fun pruneAutoLog(log: List<AutoResult>, s: Settings, apps: List<AppItem> = emptyList()): List<AutoResult> {
+    val deduped = mergeAutoLog(log, emptyList())
+    if (deduped.isEmpty()) return emptyList()
+    val byId = apps.associateBy { it.id }
+    return deduped.filter { r ->
+        if (r.ok) return@filter true
+        if (r.appId in s.autoSkip) return@filter false
+        val inst = s.installedVersions[r.appId]?.ifEmpty { null } ?: return@filter false
+        if (isComparableVersion(r.version) && isComparableVersion(inst) && compareVersions(inst, r.version) >= 0) return@filter false
+        val app = byId[r.appId]
+        app == null || hasAvailableUpdate(app, inst, s.streamFor(app), s.installedBuilds[app.id])
+    }
+}
 // endregion
 
 // region my apps
-enum class MyAppsFilter(val label: String, val icon: String) { ALL("All", "fa-box-archive"), INSTALLED("Installed", "fa-circle-check"), DOWNLOADED("Downloaded", "fa-download"), UPDATES("Updates", "fa-arrow-up") }
+enum class MyAppsFilter(val label: String, val icon: String) {
+    ALL("All", "fa-box-archive"),
+    INSTALLED("Installed", "fa-circle-check"),
+    DOWNLOADED("Downloaded", "fa-download"),
+    UPDATES("Updates", "fa-arrow-up"),
+    HIDDEN("Hidden apps", "fa-eye-slash"),
+}
 
 data class MyAppRow(
     val app: AppItem, val status: String, val installedVersion: String?, val lastRemoteVersion: String?, val readyFile: String?, val cleanupFile: String?,
     val libraryFile: String?, val downloadKey: String?, val hasSavedApk: Boolean, val hasUpdate: Boolean, val isInstalledNow: Boolean,
-    val libraryStatus: String?, val progress: Float, val downloadedAt: Long, val installedAt: Long?,
+    val libraryStatus: String?, val progress: Float, val downloadedAt: Long, val installedAt: Long?, val offeredVersion: String? = null,
+    val installedBuild: InstalledBuild? = null, val offeredDate: String? = null,
 ) {
     val savedFile get() = readyFile ?: cleanupFile ?: libraryFile
     val primaryAction get() = when {
         status == "downloading" -> "view"; status == "ready" -> "install"; hasUpdate -> "update"
-        isInstalledNow && hasSavedApk -> "delete"; libraryStatus == "downloaded" -> if (hasSavedApk) "install" else "download"; else -> "view"
+        isInstalledNow && hasSavedApk -> "delete"; libraryStatus == "downloaded" && hasSavedApk -> "install"; else -> "view"
     }
     val statusLabel get() = when (status) {
         "downloading" -> "${Math.round(progress)}%"; "ready" -> "Ready to install"; "update" -> "Update available"
@@ -439,7 +926,7 @@ data class MyAppRow(
         else -> if (hasSavedApk) "APK saved" else "Downloaded"
     }
     val versionDetail get() = when {
-        hasUpdate -> preferredVersion(app).let { l -> if (installedVersion != null) "v$installedVersion → v$l" else "v$l" }
+        hasUpdate -> formatUpdateTransition(installedVersion, offeredVersion ?: preferredVersion(app), installedBuild, offeredDate.orEmpty())
         installedVersion != null -> "v$installedVersion"; lastRemoteVersion != null -> "v$lastRemoteVersion"; else -> "Saved"
     }
 }
@@ -449,18 +936,22 @@ fun buildMyAppsRows(apps: List<AppItem>, s: Settings, d: DataState, updateIds: S
     val ready = d.readyToInstall[a.id]; val cleanup = d.pendingCleanup[a.id]; val key = d.activeDownloads[a.id]
     val saved = ready != null || cleanup != null || lib?.fileName != null
     val upd = a.id in updateIds; val dl = key != null; val now = inst != null
-    if (lib == null && !now && !saved && !dl && !upd) return@mapNotNull null
+    // Uninstalled apps leave My Apps. A file that is still waiting to install stays, with Install rather than Download.
+    if (!now && !dl && ready == null && !upd) return@mapNotNull null
     if (!dl && ready == null && !isManaged(a.id, s)) return@mapNotNull null
     val status = when { dl -> "downloading"; ready != null -> "ready"; upd -> "update"; now || lib?.status == "installed" -> "installed"; else -> "downloaded" }
+    val opt = if (upd) preferredVersionOption(a, s.streamFor(a)) else null
     MyAppRow(a, status, inst, s.lastRemoteVersions[a.id], ready, cleanup?.fileName, lib?.fileName, key, saved, upd, now, lib?.status,
-        d.downloadProgress[a.id] ?: 0f, lib?.downloadedAt ?: cleanup?.timestamp ?: 0, lib?.installedAt)
+        d.downloadProgress[a.id] ?: 0f, lib?.downloadedAt ?: cleanup?.timestamp ?: 0, lib?.installedAt, opt?.displayVersion(),
+        s.installedBuilds[a.id], opt?.date?.take(10))
 }.sortedByDescending { it.downloadedAt }
 
 fun myAppsFilterOrder(saved: List<String>) = saved.mapNotNull { n -> MyAppsFilter.entries.firstOrNull { it.name == n } }.distinct().let { it + (MyAppsFilter.entries - it.toSet()) }
 
 fun MyAppRow.matches(f: MyAppsFilter) = when (f) {
-    MyAppsFilter.ALL -> true; MyAppsFilter.INSTALLED -> status == "installed" || hasUpdate
+    MyAppsFilter.ALL -> true; MyAppsFilter.INSTALLED -> isInstalledNow
     MyAppsFilter.DOWNLOADED -> status in setOf("downloading", "ready", "downloaded"); MyAppsFilter.UPDATES -> hasUpdate
+    MyAppsFilter.HIDDEN -> false
 }
 
 fun MyAppRow.matchesQuery(q: String) = q.isBlank() || q.trim().lowercase().let { t -> listOfNotNull(app.name, app.author, app.category, app.packageName).any { t in it.lowercase() } }
@@ -468,15 +959,17 @@ fun MyAppRow.matchesQuery(q: String) = q.isBlank() || q.trim().lowercase().let {
 
 // region modern storefront helpers
 fun modernSortTitle(sort: SortOption) = when (sort) {
-    SortOption.HOME -> "Home Page" to "More Picks For You"; SortOption.OLDEST -> "Oldest First" to "More Classics"
-    SortOption.NAME_ASC -> "A to Z" to "More A to Z"; SortOption.NAME_DESC -> "Z to A" to "More Z to A"
-    SortOption.SIZE_ASC -> "Smallest Footprint" to "More Lightweight Picks"; SortOption.SIZE_DESC -> "Largest Packages" to "More Heavyweights"
+    SortOption.HOME -> "Home Page" to "More Picks For You"
+    SortOption.MOST_STARRED -> "Most Starred" to "More Top Starred"
+    SortOption.MOST_DOWNLOADED -> "Most Downloaded" to "More Top Downloads"
+    SortOption.RECENTLY_UPDATED -> "Recently Updated" to "More Fresh Releases"
+    SortOption.NAME_ASC -> "A to Z" to "More A to Z"
     else -> "Recently Added" to "More Fresh Picks"
 }
 
-fun sortedModernCollections(apps: List<AppItem>, sort: SortOption, showAll: Boolean = false): List<StoreCollection> {
+fun sortedModernCollections(apps: List<AppItem>, sort: SortOption, showAll: Boolean = false, ctx: Context? = null): List<StoreCollection> {
     if (apps.isEmpty()) return emptyList()
-    val t = modernSortTitle(sort).first; val sfx = if (showAll) "-all" else ""
+    val t = ctx?.getString(sort.labelRes) ?: modernSortTitle(sort).first; val sfx = if (showAll) "-all" else ""
     return listOf(
         StoreCollection("sorted-hero-$sort$sfx", t, CollectionType.HERO, apps = apps.take(5)),
         StoreCollection("sorted-grid-$sort$sfx", t, CollectionType.SORTED_GRID, apps = if (showAll) apps else apps.take(12), totalAppCount = apps.size),
@@ -490,7 +983,7 @@ fun displaySort(layout: String, t: TabViewState) = when {
     else -> if (t.sort == SortOption.HOME) SortOption.NEWEST else t.sort
 }
 
-fun updatesCollection(apps: List<AppItem>) = if (apps.isEmpty()) null else StoreCollection("updates-available", "Updates Available", CollectionType.SWIMLANE, apps = apps.take(12), totalAppCount = apps.size)
+fun updatesCollection(apps: List<AppItem>, ctx: Context? = null) = if (apps.isEmpty()) null else StoreCollection("updates-available", ctx?.getString(R.string.store_updates_available_title) ?: "Updates Available", CollectionType.SWIMLANE, apps = apps.take(12), totalAppCount = apps.size)
 
 fun injectAfterHero(cols: List<StoreCollection>, inj: StoreCollection?): List<StoreCollection> {
     inj ?: return cols
@@ -513,13 +1006,17 @@ fun apkFileName(app: AppItem, version: String, url: String? = null) =
     "${app.name.replace(Regex("[^a-zA-Z0-9]"), "_")}_${sanitizeFileVersionToken(version.ifEmpty { app.latestVersion })}.${fileExt(url ?: app.variants.firstOrNull()?.url ?: app.downloadUrl)}"
 
 fun downloadVersionMeta(app: AppItem, url: String?, stream: String = "Stable"): Pair<String, String> {
-    if (url != null) app.availableVersions.firstOrNull { v -> v.variants.any { it.url == url } }?.let { return it.version to it.type }
-    return preferredVersion(app, stream) to stream
+    if (url != null) app.availableVersions.firstOrNull { v -> v.variants.any { it.url == url } }?.let { return it.displayVersion() to it.type }
+    val opt = preferredVersionOption(app, stream)
+    return (opt?.displayVersion() ?: preferredVersion(app, stream)) to (opt?.type ?: stream)
 }
 
 fun versionMetaFromFileName(app: AppItem, file: String?, stream: String = "Stable"): Pair<String, String> {
     val f = file?.lowercase() ?: return downloadVersionMeta(app, null, stream)
-    app.availableVersions.firstOrNull { v -> sanitizeFileVersionToken(v.version).lowercase().let { it.isNotEmpty() && f.contains(it) } }?.let { return it.version to it.type }
+    app.availableVersions.firstOrNull { v -> sanitizeFileVersionToken(v.displayVersion()).lowercase().let { it.isNotEmpty() && f.contains(it) } }
+        ?.let { return it.displayVersion() to it.type }
+    app.availableVersions.firstOrNull { v -> sanitizeFileVersionToken(v.version).lowercase().let { it.isNotEmpty() && f.contains(it) } }
+        ?.let { return it.displayVersion() to it.type }
     return downloadVersionMeta(app, null, stream)
 }
 
@@ -527,14 +1024,50 @@ fun normalizePackageName(p: String?) = p?.trim()?.lowercase().orEmpty()
 
 /** One extra name segment that marks a release channel: ".prerelease", ".beta2", ".nightly_build", ".fdroid". */
 private val CHANNEL_SEGMENT = Regex("(pre|prerelease|beta|alpha|nightly|debug|dev|canary|preview|test|testing|staging|snapshot|rc|insider|next|edge|unstable|experimental|release|internal|fdroid|foss|play|gplay|github|libre)([0-9]+|_[a-z0-9_]+)?", RegexOption.IGNORE_CASE)
+private val CHANNEL_CHAIN = Regex("^${CHANNEL_SEGMENT.pattern}(\\.${CHANNEL_SEGMENT.pattern})*$", RegexOption.IGNORE_CASE)
+
+private val CHANNEL_ID_HINT = Regex("(nightly|canary|beta|alpha|preview|dev|snapshot|experimental|unstable|insider)", RegexOption.IGNORE_CASE)
 
 /** Packages that count as this app being installed. Channel builds install beside the stable app under an extra segment, so any
- *  installed package shaped like that is matched too, not just the suffixes Orion knows by name. */
-fun packageCandidates(app: AppItem, resolved: String?, installed: Collection<String> = emptyList()): List<String> {
+ *  installed package shaped like that is matched too unless another catalog listing explicitly claims that package name. */
+fun packageCandidates(
+    app: AppItem,
+    resolved: String?,
+    installed: Collection<String> = emptyList(),
+    excluded: Set<String> = emptySet(),
+): List<String> {
     val p = app.packageName?.ifEmpty { null } ?: return emptyList()
-    val prefix = "$p."
-    val channels = installed.filter { it.length > prefix.length && it.startsWith(prefix, true) && CHANNEL_SEGMENT.matches(it.substring(prefix.length)) }.sorted()
-    return (listOfNotNull(resolved?.ifEmpty { null }, p) + Defaults.PACKAGE_SUFFIXES.map { p + it } + channels).distinct()
+    val pLow = normalizePackageName(p)
+    // Nightly/channel builds that accidentally carry a shared stable package id must not claim the stable install
+    val effectiveBase = if (pLow == "com.brave.browser" && CHANNEL_ID_HINT.containsMatchIn("${app.id} ${app.name}")) "com.brave.browser_nightly" else p
+    val prefix = "$effectiveBase."
+    val under = "${effectiveBase}_"
+    val channels = installed.filter {
+        val k = normalizePackageName(it)
+        k !in excluded &&
+            ((it.length > prefix.length && it.startsWith(prefix, true) && CHANNEL_CHAIN.matches(it.substring(prefix.length))) ||
+                (it.length > under.length && it.startsWith(under, true) && CHANNEL_SEGMENT.matches(it.substring(under.length))))
+    }.sorted()
+    val derived = (Defaults.PACKAGE_SUFFIXES.map { effectiveBase + it } + channels)
+        .filter { normalizePackageName(it) == pLow || normalizePackageName(it) !in excluded }
+    val baseList = if (effectiveBase != p) listOfNotNull(resolved?.ifEmpty { null }?.takeIf { normalizePackageName(it) != pLow }, effectiveBase)
+        else listOfNotNull(resolved?.ifEmpty { null }, effectiveBase)
+    return (baseList + derived).distinct()
+}
+
+fun hasEnoughSpaceForDownload(primary: java.io.File, fallback: java.io.File, minBytes: Long = 64L * 1024 * 1024): Boolean {
+    fun avail(f: java.io.File): Pair<Long, Long> {
+        runCatching { f.mkdirs() }
+        val stat = runCatching { android.os.StatFs(f.absolutePath).availableBytes }.getOrDefault(0L)
+        val total = runCatching { maxOf(f.totalSpace, android.os.StatFs(f.absolutePath).totalBytes) }.getOrDefault(0L)
+        return maxOf(f.usableSpace, stat) to total
+    }
+    val (pFree, pTotal) = avail(primary)
+    if (pFree >= minBytes) return true
+    val (fFree, fTotal) = avail(fallback)
+    if (pTotal == 0L && fFree >= minBytes) return true
+    if (pFree == 0L && pTotal == 0L && fTotal == 0L) return true
+    return false
 }
 
 data class InstallExpectation(val appId: String, val version: String?)
@@ -548,8 +1081,8 @@ fun resolveOwnedAppId(group: List<AppItem>, pkgKey: String, installed: String, s
     val owner = s.packageOwners[pkgKey]?.takeIf { it in ids }
     if (owner != null && isSameVersion(s.lastRemoteVersions[owner], installed)) return owner
     group.filter { isSameVersion(s.lastRemoteVersions[it.id], installed) }.singleOrNull()?.let { return it.id }
-    group.filter { isSameVersion(preferredVersion(it, s.streamOf(it.id)), installed) }.singleOrNull()?.let { return it.id }
-    if (owner != null && group.none { isComparableVersion(s.lastRemoteVersions[it.id]) || isComparableVersion(preferredVersion(it, s.streamOf(it.id))) }) return owner
+    group.filter { isSameVersion(preferredVersion(it, s.streamFor(it)), installed) }.singleOrNull()?.let { return it.id }
+    if (owner != null && group.none { isComparableVersion(s.lastRemoteVersions[it.id]) || isComparableVersion(preferredVersion(it, s.streamFor(it))) }) return owner
     return null
 }
 // endregion
@@ -557,6 +1090,38 @@ fun resolveOwnedAppId(group: List<AppItem>, pkgKey: String, installed: String, s
 // ---------------- Submission helpers ----------------
 
 data class RepoSource(val provider: String, val repoPath: String, val owner: String, val repo: String, val domain: String? = null)
+
+/** The repo to show as an app's source. TV listings from before the submit form had a repo field keep that link in downloadUrl. */
+fun sourceRepoUrl(app: AppItem): String? {
+    app.repoUrl?.takeIf { it.isNotBlank() && it != "#" }?.let { return it }
+    if (app.platform != Platform.TV) return null
+    val link = app.downloadUrl.trim().let { if (it.startsWith("http", true)) it else "https://$it" }
+    val src = parseRepoSource(link) ?: return null
+    return when (src.provider) { "github" -> "https://github.com/${src.repoPath}"; "codeberg" -> "https://codeberg.org/${src.repoPath}"; else -> "https://${src.domain}/${src.repoPath}" }
+}
+
+/** Other catalog or Orbit entries targeting the same Android packageName, letting users switch patch/build sources (#228). */
+fun alternativePackageSources(app: AppItem, allApps: List<AppItem>): List<AppItem> {
+    val pkg = normalizePackageName(app.packageName)
+    if (pkg.isEmpty()) return emptyList()
+    return allApps.asSequence()
+        .filter { it.id != app.id && normalizePackageName(it.packageName) == pkg }
+        .distinctBy { it.id }
+        .sortedWith(compareBy<AppItem> { Orbit.owns(it.id) }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.name })
+        .toList()
+}
+
+/** Source URL suitable for tracking a Store catalog entry inside Orbit. */
+fun catalogSourceUrl(app: AppItem): String? {
+    sourceRepoUrl(app)?.takeIf { it.isNotBlank() && it != "#" }?.let { return it }
+    app.githubRepo?.trim()?.trim('/')?.takeIf { it.isNotEmpty() }?.let { return "https://github.com/${it.removePrefix("https://github.com/").trim('/')}" }
+    app.codebergRepo?.trim()?.trim('/')?.takeIf { it.isNotEmpty() }?.let { return "https://codeberg.org/$it" }
+    app.gitlabRepo?.trim()?.trim('/')?.takeIf { it.isNotEmpty() }?.let {
+        val dom = app.gitlabDomain?.trim()?.ifEmpty { null } ?: "gitlab.com"
+        return "https://$dom/$it"
+    }
+    return app.downloadUrl.trim().takeIf { it.startsWith("http", true) && !it.endsWith("/") && Orbit.sourceOf(it) != OrbitSource.WEB }
+}
 
 /** github / gitlab (any host containing "gitlab", nested groups) / codeberg; stops at tree, blob, raw, releases. */
 fun parseRepoSource(repoUrl: String): RepoSource? = runCatching {
@@ -571,7 +1136,8 @@ fun parseRepoSource(repoUrl: String): RepoSource? = runCatching {
     when {
         host.endsWith("github.com") -> RepoSource("github", path, owner, repo)
         gitlab -> RepoSource("gitlab", path, owner, repo, host)
-        host.endsWith("codeberg.org") -> RepoSource("codeberg", path, owner, repo)
+        host.endsWith("codeberg.org") -> RepoSource("codeberg", path, owner, repo, host)
+        "forgejo" in host.lowercase() || "gitea" in host.lowercase() || host.lowercase().startsWith("git.") -> RepoSource("forgejo", path, owner, repo, host)
         else -> null
     }
 }.getOrNull()
@@ -682,17 +1248,20 @@ data class ReleaseSection(val title: String, val items: List<String>)
 private val BOLD_LEAD = Regex("""^\*\*(.+?)\*\*""")
 private val MD_LINK = Regex("""\[([^\]]+)]\([^)]*\)""")
 
+/** Headlines for the What's new sheet, with the Markdown markers taken off. */
+private fun plainNote(s: String) = s.replace(MD_LINK, "$1").replace(Regex("""[*_`#>]+"""), " ").replace(Regex("""\s+"""), " ").trim()
+
 /** Markdown body → headlines. A bullet's bold lead is its headline; without one, its first sentence, trimmed to fit a line or two. */
 fun releaseHighlights(body: String): List<ReleaseSection> {
     val out = mutableListOf<ReleaseSection>(); var title = ""; var items = mutableListOf<String>()
     fun flush() { if (items.isNotEmpty()) out += ReleaseSection(title, items); items = mutableListOf() }
     body.lineSequence().map { it.trim() }.forEach { l ->
         when {
-            l.startsWith("#") -> { flush(); title = l.trimStart('#').trim().replace("**", "") }
+            l.startsWith("#") -> { flush(); title = plainNote(l.trimStart('#').trim()) }
             l.startsWith("- ") || l.startsWith("* ") -> {
                 val t = l.drop(2).trim()
                 val head = BOLD_LEAD.find(t)?.groupValues?.get(1) ?: t.substringBefore(". ")
-                val line = head.replace(MD_LINK, "$1").replace("**", "").replace("`", "").trim().trimEnd(':', '.')
+                val line = plainNote(head).trimEnd(':', '.').trim()
                 if (line.isNotEmpty()) items += if (line.length <= 90) line else line.take(88).substringBeforeLast(' ') + "…"
             }
         }
@@ -727,10 +1296,11 @@ fun appRepo(app: AppItem): RepoSource? {
 fun releaseNotesApi(app: AppItem, tag: String): Pair<String, String>? {
     if (tag.isBlank()) return null
     val r = appRepo(app) ?: return null; val t = enc(tag)
+    val dom = r.domain?.ifBlank { null } ?: "codeberg.org"
     return when (r.provider) {
         "github" -> "https://api.github.com/repos/${r.repoPath}/releases/tags/$t" to "body"
         "gitlab" -> "https://${r.domain}/api/v4/projects/${enc(r.repoPath)}/releases/$t" to "description"
-        else -> "https://codeberg.org/api/v1/repos/${r.repoPath}/releases/tags/$t" to "body"
+        else -> "https://$dom/api/v1/repos/${r.repoPath}/releases/tags/$t" to "body"
     }
 }
 
@@ -746,6 +1316,8 @@ fun cleanNotes(md: String): String {
         .replace(Regex("""!\[[^\]]*]\([^)]*\)"""), "")
         .replace(MD_LINK, "$1")
         .replace(Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE), "\n")
+        .replace(Regex("""<li[^>]*>""", RegexOption.IGNORE_CASE), "\n- ")
+        .replace(Regex("""</?(?:p|div|h[1-6]|ul|ol|blockquote|tr)[^>]*>""", RegexOption.IGNORE_CASE), "\n")
         .replace(Regex("<[^>]+>"), "")
         .lines().asSequence().map { it.trim() }
         // A boilerplate heading drops its whole section up to the next heading

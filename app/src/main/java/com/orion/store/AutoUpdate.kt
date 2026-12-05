@@ -49,37 +49,55 @@ object AutoUpdate {
     @Suppress("DEPRECATION")
     fun schedule(ctx: Context, s: Settings) {
         val js = ctx.getSystemService(JobScheduler::class.java) ?: return
-        if (!s.autoUpdateEnabled) { js.cancel(JOB_ID); return }
-        val net = if (s.wifiOnly) JobInfo.NETWORK_TYPE_UNMETERED else JobInfo.NETWORK_TYPE_ANY
-        // Rescheduling an identical job restarts its clock, so only touch it when it is missing or the network rule changed
-        if (js.getPendingJob(JOB_ID)?.networkType == net) return
+        val mins = s.checkEveryMin
+        if (mins <= 0) { js.cancel(JOB_ID); return }
+        val net = if (s.wifiOnly || s.autoWifiOnly) JobInfo.NETWORK_TYPE_UNMETERED else JobInfo.NETWORK_TYPE_ANY
+        val period = mins.coerceAtLeast(15) * 60_000L
+        val flex = (period / 6).coerceAtLeast(5 * 60_000L).coerceAtMost(period / 2)
+        val pending = js.getPendingJob(JOB_ID)
+        // Rescheduling an identical job restarts its clock, so only touch it when the rule changed
+        if (pending?.networkType == net && pending.intervalMillis == period) return
         js.schedule(JobInfo.Builder(JOB_ID, ComponentName(ctx, AutoUpdateJob::class.java))
-            .setPeriodic(6 * 3_600_000L, 3_600_000L).setRequiredNetworkType(net).setPersisted(true)
+            .setPeriodic(period, flex).setRequiredNetworkType(net)
             .apply { if (Build.VERSION.SDK_INT >= 26) setRequiresBatteryNotLow(true).setRequiresStorageNotLow(true) }
             .build())
     }
 
     suspend fun run(ctx: Context) {
         Store.init(ctx); val s0 = Store.settings.value
-        if (!s0.autoUpdateEnabled || uiVisible) return
+        if (uiVisible || s0.checkEveryMin <= 0) return
+        com.orion.store.platform.AssetAuth.arm(s0, Store.data.value.orbit)
+        refreshOrbit(s0)
+        if (!s0.autoUpdateEnabled) { Store.data.save(); return }
         Downloads.init(ctx, s0.forcedStoreUpdate?.downloadFileName)
         val tracker = AppTracker(ctx).apply { root = s0.rootMode }
         val apps = catalog(ctx, s0); if (apps.isEmpty()) return
         val now = System.currentTimeMillis()
         // Trust Android, not the last sync: the user may have updated or removed apps since Orion last ran
+        val installedMap = tracker.installedInfos()
+        val installedKeys = installedMap?.keys.orEmpty()
+        val declaredPkgs = apps.mapNotNull { normalizePackageName(it.packageName).takeIf { p -> p.isNotEmpty() } }.toSet()
         val live = s0.installedVersions.mapNotNull { (id, _) ->
-            val pkg = s0.resolvedPackageNames[id] ?: apps.firstOrNull { it.id == id }?.packageName ?: return@mapNotNull null
-            tracker.appInfo(pkg).takeIf { it.installed }?.let { id to it.version }
+            val app = apps.firstOrNull { it.id == id }
+            val cands = if (app != null) packageCandidates(app, s0.resolvedPackageNames[id], installedKeys, declaredPkgs - normalizePackageName(app.packageName))
+                else listOfNotNull(s0.resolvedPackageNames[id])
+            val hitInfo = if (installedMap != null) cands.firstNotNullOfOrNull { installedMap[it]?.takeIf { p -> p.installed } }
+                else cands.firstNotNullOfOrNull { tracker.appInfo(it).takeIf { p -> p.installed } }
+            hitInfo?.let { id to it.version }
         }.toMap()
         val todo = availableUpdates(apps, s0.copy(installedVersions = live), now)
-            .filter { it.installsHere() && it.id !in Store.data.value.activeDownloads && (s0.resolvedPackageNames[it.id] ?: it.packageName) != ctx.packageName }
+            .filter { it.installsHere() && it.id !in s0.autoSkip && it.id !in Store.data.value.activeDownloads && (s0.resolvedPackageNames[it.id] ?: it.packageName) != ctx.packageName }
         val log = mutableListOf<AutoResult>()
         for (app in todo) {
             if (uiVisible) break
+            val targetVer = downloadVersionMeta(app, null, s0.streamFor(app)).first
+            val readyFile = Store.data.value.readyToInstall[app.id]?.let(Downloads::file)
+            // Already downloaded & awaiting user confirmation for this exact version: don't re-notify or duplicate autoLog
+            if (s0.autoLog.any { it.appId == app.id && !it.ok && it.version == targetVer } && readyFile?.exists() == true) continue
             val r = update(ctx, tracker, app, s0)
             if (r != null) log += r
         }
-        if (log.isNotEmpty()) Store.settings.update { it.copy(autoLog = (it.autoLog + log).takeLast(30)) }
+        if (log.isNotEmpty()) Store.settings.update { it.copy(autoLog = mergeAutoLog(it.autoLog, log)) }
         Store.settings.save(); Store.data.save()
         notifySummary(ctx, log)
     }
@@ -92,43 +110,59 @@ object AutoUpdate {
             if (r.failed || m.isEmpty()) null else CatalogProcessor.process(r.rawApps, m) + Store.data.value.importedApps.map { CatalogProcessor.processItem(it, m) }
         }.getOrNull()
         val base = fresh?.takeIf { it.isNotEmpty() } ?: (repo.cached()?.apps.orEmpty() + Store.data.value.importedApps)
-        // Orbit apps are checked at their own sources on the same pass, keeping anything the user edited meanwhile
+        base + Store.data.value.orbit.filter { !it.paused && !it.trackOnly }.map {
+            val allowPre = !s.stableOnly && (it.includePre || s.orbitIncludePre)
+            it.toItem(s.daysFor(it), s.orbitStreamOf(it), allowPre = allowPre)
+        }
+    }
+
+    /** Orbit sources are read on every pass, whether or not the downloads themselves are turned on. */
+    private suspend fun refreshOrbit(s: Settings) {
         val now = System.currentTimeMillis()
-        val orbit = runCatching { Orbit.refreshAll(Store.data.value.orbit, s.orbitTokens(), now) }.getOrNull()?.associateBy { it.id }
-        if (orbit != null) Store.data.update { st -> st.copy(orbit = st.orbit.map { cur -> orbit[cur.id]?.let { f -> cur.copy(versions = f.versions, checkedAt = f.checkedAt, error = f.error) } ?: cur }) }
-        base + Store.data.value.orbit.filter { !it.paused }.map { it.toItem() }
+        val orbit = runCatching { Orbit.refreshAll(Store.data.value.orbit, s.orbitTokens(), now, !s.stableOnly && s.orbitIncludePre) }.getOrNull()?.associateBy { it.id } ?: return
+        Store.data.update { st -> st.copy(orbit = st.orbit.map { cur -> orbit[cur.id]?.let { f -> cur.copy(versions = f.versions, checkedAt = f.checkedAt, error = f.error) } ?: cur }) }
     }
 
     /** One app: download (or reuse a finished download), verify, install. Null = nothing worth reporting (download-only mode). */
     private suspend fun update(ctx: Context, tracker: AppTracker, app: AppItem, s: Settings): AutoResult? {
         val pkg = s.resolvedPackageNames[app.id] ?: app.packageName.orEmpty()
-        val version = downloadVersionMeta(app, null, s.streamOf(app.id)).first
+        val version = downloadVersionMeta(app, null, s.streamFor(app)).first
         fun result(ok: Boolean, error: String? = null) = AutoResult(app.id, app.name, version, ok, error, System.currentTimeMillis())
         // The build of the app's own channel: a Beta user gets the next Beta, not the Stable APK under a Beta version
-        val variants = app.availableVersions.firstOrNull { it.version == version }?.variants?.ifEmpty { null } ?: app.variants
-        val url = sanitizeDownloadUrl(variants.firstOrNull()?.url ?: app.downloadUrl)
-        if (url == "#" || !url.startsWith("http")) return result(false, "No direct APK download for this app.")
-        val name = apkFileName(app, version)
-        val f = Downloads.file(name) ?: return result(false, "Invalid file name.")
+        val variants = app.availableVersions.firstOrNull { it.version == version || it.displayVersion() == version }?.variants?.ifEmpty { null } ?: app.variants
+        val (rawArch, abis) = tracker.deviceArch()
+        val raw = pickVariant(variants, s, rawArch, abis)?.url ?: app.downloadUrl
+        val url = sanitizeDownloadUrl(try { Orbit.privateDownloadUrl(raw, s.orbitTokens()) } catch (_: Exception) { raw })
+        if (url == "#" || !url.startsWith("http")) return result(false, ctx.getString(R.string.autoupdate_no_direct_apk_download_for_this))
+        val name = apkFileName(app, version, raw)
+        val f = Downloads.file(name) ?: return result(false, ctx.getString(R.string.autoupdate_invalid_file_name))
         if (!f.exists() || f.length() == 0L) {
-            runCatching { Downloads.start(url, name) }.onFailure { return result(false, "Download could not start.") }
+            runCatching { Downloads.start(url, name) }.onFailure { return result(false, ctx.getString(R.string.autoupdate_download_could_not_start)) }
             val st = withTimeoutOrNull(20 * 60_000L) { Downloads.state.first { it[name]?.status != DlStatus.RUNNING } }?.get(name)?.status
             Downloads.forget(name)
-            if (st != DlStatus.SUCCESSFUL || Downloads.status(name).status != DlStatus.SUCCESSFUL) return result(false, "Download failed. Orion retries on its next pass.")
+            if (st != DlStatus.SUCCESSFUL || Downloads.status(name).status != DlStatus.SUCCESSFUL) return result(false, ctx.getString(R.string.autoupdate_download_failed_orion_retries_on_its))
         }
         // Never install something other than what is installed: a wrong or tampered file stops here
         val actual = withContext(Dispatchers.IO) { if (tracker.isValidApk(f)) tracker.archivePackage(f) else null }
-        if (actual == null) { f.delete(); return result(false, "The downloaded file is not a valid APK.") }
-        if (pkg.isNotEmpty() && actual != pkg) { f.delete(); return result(false, "The download is a different app ($actual), so it was not installed.") }
+        if (actual == null) { f.delete(); return result(false, ctx.getString(R.string.autoupdate_the_downloaded_file_is_not_a)) }
+        if (pkg.isNotEmpty() && actual != pkg) { f.delete(); return result(false, ctx.getString(R.string.autoupdate_the_download_is_a_different_app, actual)) }
         val now = System.currentTimeMillis()
-        Store.data.update { if (app.id in it.readyToInstall) it else it.completeDownload(app.id, name, now) }
+        Store.data.update { cur ->
+            val prev = cur.readyToInstall[app.id]
+            if (prev == name) cur else {
+                prev?.let { Downloads.file(it)?.delete() }
+                cur.completeDownload(app.id, name, now)
+            }
+        }
         if (!s.autoInstall) { notifyReady(ctx, app, name); return null }
 
         val error = install(ctx, tracker, s, f, actual, app.name)
         if (error != null) { notifyReady(ctx, app, name, error); return result(false, error) }
         val ver = tracker.appInfo(actual).version
+        val relDate = (app.availableVersions.firstOrNull { (it.displayVersion() == version || it.version == version) }
+            ?: preferredVersionOption(app, s.streamFor(app)))?.date?.take(10).orEmpty()
         Store.settings.update { it.copy(installedVersions = it.installedVersions + (app.id to ver), lastRemoteVersions = it.lastRemoteVersions + (app.id to ver),
-            installedBuilds = it.installedBuilds + (app.id to InstalledBuild(ver, version)), packageOwners = it.packageOwners + (normalizePackageName(actual) to app.id)) }
+            installedBuilds = it.installedBuilds + (app.id to InstalledBuild(ver, version, relDate)), packageOwners = it.packageOwners + (normalizePackageName(actual) to app.id)) }
         Store.data.update { it.recordInstalled(app.id, ver, null, now).copy(readyToInstall = it.readyToInstall - app.id) }
         f.delete()
         return result(true)
@@ -136,21 +170,20 @@ object AutoUpdate {
 
     /** Null on success, else why it failed, worded for the user. Also used by the store for auto-updates it downloads itself. */
     suspend fun install(ctx: Context, tracker: AppTracker, s: Settings, f: File, pkg: String, name: String): String? {
-        tracker.clash(f)?.let { return clashText(it.second, name).second }
-        if (s.rootMode || s.useShizuku) return runCatching { tracker.installShizuku(f.name, s.updateLock, if (s.installOptions) s.installFlags else emptyList()) }.exceptionOrNull()?.let { installFailureText(it.message, name).second }
-        if (s.useDhizuku) return runCatching { DhizukuBridge.install(ctx, f) }.exceptionOrNull()?.let { installFailureText(it.message, name).second }
+        tracker.clash(f)?.let { return clashText(ctx, it.second, name).second }
+        if (s.rootMode || s.useShizuku) return runCatching { tracker.installShizuku(f.name, s.updateLock, if (s.installOptions) s.installFlags else emptyList()) }.exceptionOrNull()?.let { installFailureText(ctx, it.message, name).second }
+        if (s.useDhizuku) return runCatching { DhizukuBridge.install(ctx, f) }.exceptionOrNull()?.let { installFailureText(ctx, it.message, name).second }
         // Skip the 24-hour wait: the same shell-user install as the button, falling back to a session when adbd is unreachable
         if (s.directInstall && WirelessAdb.supported && runCatching { WirelessAdb.install(ctx, f) }.isSuccess) return null
-        if (Build.VERSION.SDK_INT < 31) return "Android ${Build.VERSION.RELEASE} needs you to confirm installs. Root or Shizuku make them silent."
-        if (!tracker.canRequestInstalls()) return "Allow Orion to install apps, then updates can install on their own."
+        if (Build.VERSION.SDK_INT < 31) return ctx.getString(R.string.autoupdate_android_needs_you_to_confirm_installs, Build.VERSION.RELEASE)
+        if (!tracker.canRequestInstalls()) return ctx.getString(R.string.autoupdate_allow_orion_to_install_apps_then)
         val (status, msg) = sessionInstall(ctx, f, pkg)
         return when (status) {
             PackageInstaller.STATUS_SUCCESS -> null
-            PackageInstaller.STATUS_PENDING_USER_ACTION -> "Android asked to confirm this one. That happens for apps another store installed, or apps built for an old Android version."
-            else -> installFailureText(msg, name).second
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> ctx.getString(R.string.autoupdate_android_asked_to_confirm_this_one)
+            else -> installFailureText(ctx, msg, name).second
         }
     }
-
 
     private val sessions = ConcurrentHashMap<Int, CompletableDeferred<Pair<Int, String?>>>()
 
@@ -171,7 +204,7 @@ object AutoUpdate {
                 val i = Intent(ctx, InstallReceiver::class.java).setPackage(ctx.packageName)
                 session.commit(PendingIntent.getBroadcast(ctx, id, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE).intentSender)
             }
-            withTimeoutOrNull(3 * 60_000L) { done.await() } ?: (PackageInstaller.STATUS_FAILURE to "Android did not answer in time. Orion retries on its next pass.")
+            withTimeoutOrNull(3 * 60_000L) { done.await() } ?: (PackageInstaller.STATUS_FAILURE to ctx.getString(R.string.autoupdate_android_did_not_answer_in_time))
         } catch (e: Exception) {
             runCatching { pi.abandonSession(id) }; PackageInstaller.STATUS_FAILURE to e.message
         } finally { sessions -= id }
@@ -187,15 +220,15 @@ object AutoUpdate {
     }
 
     private fun channel(ctx: Context) = NotificationManagerCompat.from(ctx).createNotificationChannel(
-        NotificationChannelCompat.Builder(CHANNEL, NotificationManagerCompat.IMPORTANCE_DEFAULT).setName("Orion Updates").build())
+        NotificationChannelCompat.Builder(CHANNEL, NotificationManagerCompat.IMPORTANCE_DEFAULT).setName(ctx.getString(R.string.autoupdate_orion_updates)).build())
 
     /** Opens the app's page with the file ready, the same extras the store's own "ready" notification uses. */
     private fun notifyReady(ctx: Context, app: AppItem, file: String, error: String? = null) = runCatching {
         channel(ctx)
         val i = Intent(ctx, OrionActivity::class.java).setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP).putExtra("appId", app.id).putExtra("fileName", file)
         NotificationManagerCompat.from(ctx).notify(app.id.hashCode(), NotificationCompat.Builder(ctx, CHANNEL).setSmallIcon(android.R.drawable.stat_sys_download_done)
-            .setContentTitle(if (error == null) "${app.name} update ready" else "${app.name} needs you").setContentText(error ?: "Tap to install.")
-            .setStyle(NotificationCompat.BigTextStyle().bigText(error ?: "Tap to install.")).setAutoCancel(true)
+            .setContentTitle(if (error == null) ctx.getString(R.string.autoupdate_update_ready, app.name) else ctx.getString(R.string.autoupdate_needs_you, app.name)).setContentText(error ?: ctx.getString(R.string.autoupdate_tap_to_install))
+            .setStyle(NotificationCompat.BigTextStyle().bigText(error ?: ctx.getString(R.string.autoupdate_tap_to_install))).setAutoCancel(true)
             .setContentIntent(PendingIntent.getActivity(ctx, app.id.hashCode(), i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)).build())
     }
 
@@ -204,7 +237,7 @@ object AutoUpdate {
         channel(ctx)
         val launch = ctx.packageManager.getLaunchIntentForPackage(ctx.packageName)
         NotificationManagerCompat.from(ctx).notify(JOB_ID, NotificationCompat.Builder(ctx, CHANNEL).setSmallIcon(com.orion.store.R.drawable.ic_launcher_monochrome)
-            .setContentTitle(if (ok.size == 1) "${ok[0].name} updated" else "${ok.size} apps updated").setContentText(ok.joinToString { it.name }).setAutoCancel(true)
+            .setContentTitle(if (ok.size == 1) ctx.getString(R.string.autoupdate_updated, ok[0].name) else ctx.getString(R.string.autoupdate_apps_updated, ok.size)).setContentText(ok.joinToString { it.name }).setAutoCancel(true)
             .apply { launch?.let { setContentIntent(PendingIntent.getActivity(ctx, JOB_ID, it, PendingIntent.FLAG_IMMUTABLE)) } }.build())
     }
 }

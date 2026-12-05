@@ -1,5 +1,7 @@
 package com.orion.store.data
 
+import android.content.Context
+import com.orion.store.R
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -32,15 +34,33 @@ object CatalogProcessor {
     private val LIST_KEYS = setOf("tags", "screenshots", "patches")
     private val PC_TAGS = setOf("windows", "pc", "desktop", "win32", "win64")
 
+    private val TV_WORD = Regex("""(?:^|[^a-z])(?:android[-_ ]?tv|atv|tv)(?:$|[^a-z])""", RegexOption.IGNORE_CASE)
+    private val ARM_WORD = Regex("""(?:^|[^a-z])arm(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
+    /** "ARM 64", "ARM-64", "arm_64": a spaced name that the plain "arm64" check misses and ARM_WORD would read as 32-bit. */
+    private val ARM_64_WORD = Regex("""(?:^|[^a-z])arm[ _-]64(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
+    private val X86_NAME = Regex("""(?:^|[^a-z0-9])(?:x86|x64|i[36]86|amd64)(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
+
     fun determineArch(name: String): String = name.lowercase().let {
-        when { "arm64" in it || "v8a" in it -> "ARM64"; "armeabi" in it || "v7a" in it -> "ARMv7"; "x86_64" in it || "x64" in it -> "x64"; "x86" in it -> "x86"; else -> "Universal" }
+        val hasTv = TV_WORD.containsMatchIn(it)
+        val isArm64 = "arm64" in it || "aarch64" in it || "v8a" in it || "armv8" in it || "arm-v8" in it || "arm_v8" in it || "arm8" in it || ARM_64_WORD.containsMatchIn(it)
+        val isArmv7 = "armeabi" in it || "armv7" in it || "arm-v7" in it || "arm_v7" in it || "arm7" in it || "v7a" in it || ARM_WORD.containsMatchIn(it)
+        when {
+            hasTv -> "TV"
+            isArm64 -> "ARMv8a"
+            isArmv7 -> "ARMv7a"
+            else -> "Universal"
+        }
     }
 
     private val VERSION_NOISE = listOf("armeabi-v7a", "arm64-v8a", "x86_64", "x86", "v7a", "v8a", "-all", "_all", "-universal", "_universal", "universal", ".apks", ".xapk", ".apkm", ".apk", "release", "mod", "beta", "alpha", "nightly", "debug")
-    private val VERSION = Regex("v?(\\d+(?:\\.\\d+)+)")
+    private val PRERELEASE_SUFFIX = Regex("[-._]?(?:beta|alpha|nightly|debug)(?:\\.?\\d+)?")
+    // The trailing group keeps a build number: "4.3.4-4445" must not collapse to "4.3.4", or every
+    // nightly of a release reads as the same build.
+    private val VERSION = Regex("v?(\\d+(?:\\.\\d+)+(?:[-._]\\d+)*)")
     private val REPO_HOST = Regex("^https?://(www\\.)?(github\\.com|gitlab\\.com|codeberg\\.org)/")
     fun extractVersion(s: String?): String? {
         var c = s?.lowercase()?.trim() ?: return null
+        c = PRERELEASE_SUFFIX.replace(c, "")
         VERSION_NOISE.forEach { c = c.replace(it, "") }
         return VERSION.find(c)?.groupValues?.get(1)?.replace('-', '.')
     }
@@ -52,12 +72,14 @@ object CatalogProcessor {
         return "${if (v % 1.0 == 0.0) v.toLong().toString() else v.toString()} ${units[i]}"
     }
 
-    fun detectStream(file: String, tag: String, prerelease: Boolean): String {
-        val t = "$file $tag".lowercase()
+    private val DEV_PRERELEASE = Regex("""(^|[^a-z])dev\d*([^a-z]|$)""")
+
+    fun detectStream(file: String, tag: String, prerelease: Boolean, title: String = ""): String {
+        val t = "$file $tag $title".lowercase()
         return when {
             listOf("nightly", "daily", "snapshot").any { it in t } -> "Nightly"
             listOf("alpha", "canary", "debug").any { it in t } -> "Alpha"
-            listOf("beta", "preview", "rc", "pre").any { it in t } || prerelease -> "Beta"
+            listOf("beta", "preview", "rc", "pre").any { it in t } || prerelease || DEV_PRERELEASE.containsMatchIn(t) -> "Beta"
             else -> "Stable"
         }
     }
@@ -85,37 +107,45 @@ object CatalogProcessor {
         val o = raw as? JsonObject ?: return null
         val a = runCatching { json.decodeFromJsonElement(AppItem.serializer(), coerce(o)) }.getOrNull() ?: return null
         val plat = normalizePlatform(a.platform).let { if (it == Platform.ANDROID && a.tags.any { t -> t.lowercase() in PC_TAGS }) Platform.PC else it }
-        val cat = a.category.trim().ifEmpty { "Utility" }.let { it.first().uppercase() + it.drop(1).lowercase() }
+        val cat = canonicalCategory(a.category.trim().ifEmpty { "Utility" })
+        val resolvedVer = a.latestVersion.takeIf { it.isNotBlank() && !it.equals("Latest", ignoreCase = true) }
+            ?: a.version.takeIf { it.isNotBlank() && !it.equals("Latest", ignoreCase = true) }
+            ?: "Latest"
         return a.copy(
             id = a.id.ifEmpty { a.packageName?.ifEmpty { null } ?: a.name }, category = cat, platform = plat, tags = a.tags.filter { it.isNotEmpty() },
-            icon = sanitizeUrl(a.icon).let { if (it == "#") "" else it }, version = a.version.ifEmpty { "Latest" }, latestVersion = a.latestVersion.ifEmpty { "Latest" },
+            icon = sanitizeUrl(a.icon).let { if (it == "#") "" else it }, version = a.version.ifEmpty { resolvedVer }, latestVersion = resolvedVer,
             downloadUrl = sanitizeUrl(a.downloadUrl), screenshots = a.screenshots.map(::sanitizeUrl).filter { it != "#" }, availableVersions = emptyList(),
         )
     }
 
     // region mirror
-    class Release(val tag: String, val name: String, val prerelease: Boolean, val date: String, val assets: List<Triple<String, String, Long?>>)
+    class Release(val tag: String, val name: String, val prerelease: Boolean, val date: String, val assets: List<Triple<String, String, Long?>>, val downloads: Long = 0, val channel: String? = null, val notes: String? = null)
 
     fun parseMirror(root: JsonElement?): Map<String, List<Release>> = (root as? JsonObject)?.mapNotNull { (k, v) -> releasesOf(v)?.let { k.lowercase() to it } }?.toMap().orEmpty()
 
-    /** One repo's releases, keeping only APK assets: everything else in the mirror (sources, desktop builds, checksums) is never offered. */
-    private fun releasesOf(v: JsonElement): List<Release>? {
+    /** One repo's releases, keeping only APK assets (or ZIP modules when requested by Orbit). */
+    private fun releasesOf(v: JsonElement, allowZip: Boolean = false): List<Release>? {
         val arr = when (v) { is JsonArray -> v; is JsonObject -> JsonArray(listOf(v)); else -> return null }
         return arr.mapNotNull { r ->
             val o = r as? JsonObject ?: return@mapNotNull null
             fun s(key: String) = (o[key] as? JsonPrimitive)?.contentOrNull.orEmpty()
+            var got = 0L
             val assets = (o["assets"] as? JsonArray).orEmpty().mapNotNull { e ->
                 val ao = e as? JsonObject ?: return@mapNotNull null
                 val n = (ao["name"] as? JsonPrimitive)?.contentOrNull.orEmpty(); val u = (ao["browser_download_url"] as? JsonPrimitive)?.contentOrNull.orEmpty()
-                if ("apk" !in n.lowercase() && ".apk" !in u.lowercase()) null else Triple(n, u, (ao["size"] as? JsonPrimitive)?.longOrNull)
+                val count = (ao["download_count"] as? JsonPrimitive)?.longOrNull ?: 0L
+                val ln = n.lowercase(); val lu = u.lowercase()
+                val keep = ("apk" in ln || ".apk" in lu) || (allowZip && (ln.endsWith(".zip") || ".zip" in lu))
+                if (!keep) null else { got += count; Triple(n, u, (ao["size"] as? JsonPrimitive)?.longOrNull) }
             }
             if (assets.isEmpty()) null
-            else Release(s("tag_name"), s("name"), (o["prerelease"] as? JsonPrimitive)?.booleanOrNull ?: false, s("published_at").ifEmpty { s("created_at") }, assets)
+            else Release(s("tag_name"), s("name"), (o["prerelease"] as? JsonPrimitive)?.booleanOrNull ?: false, s("published_at").ifEmpty { s("created_at") }, assets, got,
+                notes = s("body").ifEmpty { null })
         }
     }
 
-    /** GitHub-shaped releases (GitHub, Codeberg, Forgejo, Gitea) from any API response, APK assets only. */
-    fun releasesFrom(v: JsonElement): List<Release> = releasesOf(v).orEmpty()
+    /** GitHub-shaped releases (GitHub, Codeberg, Forgejo, Gitea) from any API response. */
+    fun releasesFrom(v: JsonElement, allowZip: Boolean = false): List<Release> = releasesOf(v, allowZip).orEmpty()
 
     /** Decodes repo by repo, so only one repo's JSON tree is alive at a time. */
     private object ReleasesSerializer : KSerializer<List<Release>> {
@@ -128,18 +158,119 @@ object CatalogProcessor {
     fun decodeMirror(input: InputStream): Map<String, List<Release>> =
         json.decodeFromStream(MapSerializer(String.serializer(), ReleasesSerializer), input).entries.filter { it.value.isNotEmpty() }.associate { it.key.lowercase() to it.value }
 
-    /** A refresh whose mirror failed keeps each app's last known releases instead of marking the whole catalog unavailable, while new and edited apps still come through. */
+    /**
+     * Every key [processItem] will look up for [app], in the order it tries them.
+     * Lets a caller hand `processItem` a map keyed by the plain `owner/repo` the
+     * data plane uses for its buckets.
+     */
+    fun mirrorKeys(app: AppItem): List<String> {
+        val key = when {
+            !app.githubRepo.isNullOrEmpty() -> "github::github.com::${app.githubRepo.lowercase()}"
+            !app.gitlabRepo.isNullOrEmpty() -> "gitlab::${app.gitlabDomain?.ifEmpty { null } ?: "gitlab.com"}::${app.gitlabRepo.lowercase()}"
+            !app.codebergRepo.isNullOrEmpty() -> "codeberg::codeberg.org::${app.codebergRepo.lowercase()}"
+            else -> null
+        }
+        val clean = app.repoUrl.orEmpty().replace(REPO_HOST, "").removeSuffix("/").removeSuffix(".git").removeSuffix("/").lowercase()
+        return listOfNotNull(
+            key?.lowercase(), clean.ifEmpty { null },
+            app.githubRepo?.lowercase(), app.gitlabRepo?.lowercase(), app.codebergRepo?.lowercase(),
+        ).distinct()
+    }
+
+    /**
+     * One repository's release history from tier 3 of the data plane.
+     *
+     * Bucket shape (`docs/DATA_CONTRACT.md` §7 in Orion-Data):
+     *   { "owner/repo": { "p": "<asset url prefix>", "r": [ {
+     *       "t": tag, "n": name, "p": 0|1, "d": epochSeconds, "b": base override,
+     *       "a": [ { "n": file, "s": size, "u": url or "", "c": downloads } ] } ] } }
+     *
+     * `u` is "" when the URL is exactly `base + n`, so it is rebuilt here. Never
+     * rebuild from the file name alone: hosts encode names inconsistently.
+     */
+    fun releasesFromBucket(repo: String, root: JsonElement?): List<Release> {
+        val map = root as? JsonObject ?: return emptyList()
+        val bucket = (map[repo] ?: map[repo.lowercase()]) as? JsonObject ?: return emptyList()
+        val repoPrefix = (bucket["p"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+        val entries = bucket["r"] as? JsonArray ?: return emptyList()
+        return entries.mapNotNull { entry ->
+            val o = entry as? JsonObject ?: return@mapNotNull null
+            fun s(k: String) = (o[k] as? JsonPrimitive)?.contentOrNull.orEmpty()
+            val tag = s("t")
+            val stored = s("b")
+            val base = when {
+                stored.isEmpty() -> if (repoPrefix.isEmpty()) "" else "$repoPrefix$tag/"
+                stored.startsWith("http") -> stored
+                else -> repoPrefix + stored
+            }
+            var got = 0L
+            val assets = (o["a"] as? JsonArray).orEmpty().mapNotNull { a ->
+                val ao = a as? JsonObject ?: return@mapNotNull null
+                val n = (ao["n"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                val url = ((ao["u"] as? JsonPrimitive)?.contentOrNull.orEmpty()).ifEmpty { base + n }
+                val count = (ao["c"] as? JsonPrimitive)?.longOrNull ?: 0L
+                if ("apk" !in n.lowercase() && ".apk" !in url.lowercase()) null
+                else { got += count; Triple(n, url, (ao["s"] as? JsonPrimitive)?.longOrNull) }
+            }
+            if (assets.isEmpty()) null
+            else Release(tag, s("n").ifEmpty { tag }, s("p") == "1" || s("p").equals("true", ignoreCase = true), epochIso(s("d").toLongOrNull()), assets, got,
+                notes = s("x").ifEmpty { null })
+        }
+    }
+
+    /** Epoch seconds to the ISO-8601 string [processItem] parses. */
+    private fun epochIso(seconds: Long?): String =
+        if (seconds == null || seconds <= 0) "" else runCatching { Instant.ofEpochSecond(seconds).toString() }.getOrDefault("")
+
+    /** A refresh whose mirror failed keeps each app's last known releases instead of marking the whole catalog unavailable, while new and edited apps still come through with their fresh version and size. */
     fun carryVersions(fresh: List<AppItem>, old: List<AppItem>): List<AppItem> {
         val prev = old.filter { it.availableVersions.isNotEmpty() }.associateBy { it.id }
         if (prev.isEmpty()) return fresh
         return fresh.map { a ->
             val p = prev[a.id]?.takeIf { a.availableVersions.isEmpty() } ?: return@map a
-            a.copy(version = p.version, latestVersion = p.latestVersion, downloadUrl = p.downloadUrl, variants = p.variants, availableVersions = p.availableVersions, size = p.size)
+            val rawOnly = a.version == "Latest" && a.latestVersion == "Latest" && a.size.isEmpty()
+            val unchanged = a.version == p.version && a.latestVersion == p.latestVersion &&
+                (a.size.isEmpty() || a.size == "Varies" || a.size == p.size)
+            if (!rawOnly && !unchanged) return@map a
+            a.copy(
+                version = if (rawOnly) p.version else a.version,
+                latestVersion = if (rawOnly) p.latestVersion else a.latestVersion,
+                downloadUrl = p.downloadUrl,
+                variants = p.variants,
+                availableVersions = p.availableVersions,
+                size = if (a.size.isNotEmpty() && a.size != "Varies") a.size else p.size,
+                // Counts come from the mirror tier. A refresh that lost the mirror keeps the last known total
+                // instead of wiping the storefront counters until the next good pass.
+                downloadCount = p.downloadCount ?: a.downloadCount,
+            )
         }
     }
 
     private fun dateMillis(d: String) = runCatching { Instant.parse(d).toEpochMilli() }.getOrElse { runCatching { LocalDate.parse(d.take(10)).toEpochDay() * 86_400_000 }.getOrDefault(0) }
-    private val ARCH_ORDER = mapOf("Universal" to 1, "ARM64" to 2, "ARMv7" to 3)
+    private val ARCH_ORDER = mapOf("Universal" to 1, "ARM64" to 2, "ARMv8a" to 2, "ARMv7" to 3, "ARMv7a" to 3, "TV" to 4)
+    private val PKG_ID_IN_RELEASE = Regex("""(?:^|[^a-z0-9_])([a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*){2,})(?:$|[^a-z0-9_])""")
+
+    /** Scopes multi-app repository releases (e.g. `com.akylas.documentscanner/...` vs `com.akylas.cardwallet/...`)
+     *  to [packageName] when releases carry package IDs and at least one matches [packageName]. */
+    fun filterByPackage(releases: List<Release>, packageName: String?): List<Release> {
+        val pkg = normalizePackageName(packageName)
+        if (pkg.isEmpty() || releases.none { pkg in "${it.tag} ${it.name}".lowercase() }) return releases
+        return releases.filter { r ->
+            val hay = "${r.tag} ${r.name}".lowercase()
+            pkg in hay || !PKG_ID_IN_RELEASE.containsMatchIn(hay)
+        }
+    }
+
+    private fun matchKeyword(kw: String, cands: List<Triple<String, String, Long?>>, r: Release): List<Triple<String, String, Long?>> {
+        val uName: (String) -> String = { u -> u.substringBefore('?').substringAfterLast('/').lowercase() }
+        val direct = cands.filter { (n, u) -> kw in n.lowercase() || kw in uName(u) }
+        if (direct.isNotEmpty()) return direct
+        if (kw in r.name.lowercase() || kw in r.tag.lowercase()) return cands
+        val words = kw.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (words.size <= 1) return emptyList()
+        val rel = "${r.name} ${r.tag}".lowercase()
+        return cands.filter { (n, u) -> val hay = "${n.lowercase()} ${uName(u)} $rel"; words.all { it in hay } }
+    }
 
     fun processItem(app: AppItem, mirror: Map<String, List<Release>>): AppItem {
         val url = app.repoUrl.orEmpty()
@@ -147,41 +278,30 @@ object CatalogProcessor {
         val gl = !app.gitlabRepo.isNullOrEmpty() || "gitlab" in url
         val cb = !app.codebergRepo.isNullOrEmpty() || "codeberg.org" in url
         if (!gh && !gl && !cb) return app
-        val key = when {
-            !app.githubRepo.isNullOrEmpty() -> "github::github.com::${app.githubRepo.lowercase()}"
-            !app.gitlabRepo.isNullOrEmpty() -> "gitlab::${app.gitlabDomain?.ifEmpty { null } ?: "gitlab.com"}::${app.gitlabRepo.lowercase()}"
-            !app.codebergRepo.isNullOrEmpty() -> "codeberg::codeberg.org::${app.codebergRepo.lowercase()}"
-            else -> null
-        }
-        val clean = url.replace(REPO_HOST, "").removeSuffix("/").removeSuffix(".git").removeSuffix("/").lowercase()
-        val bareGithub = app.githubRepo?.lowercase()
-        val bareGitlab = app.gitlabRepo?.lowercase()
-        val bareCodeberg = app.codebergRepo?.lowercase()
-        val releases = key?.let { mirror[it.lowercase()] }
-            ?: mirror[clean]
-            ?: bareGithub?.let { mirror[it] }
-            ?: bareGitlab?.let { mirror[it] }
-            ?: bareCodeberg?.let { mirror[it] }
-            ?: return app
-        val kw = app.releaseKeyword?.lowercase()?.ifEmpty { null }
+        val releases = filterByPackage(mirrorKeys(app).firstNotNullOfOrNull { mirror[it] } ?: return app, app.packageName)
+        val kw = app.releaseKeyword?.lowercase()?.trim()?.ifEmpty { null }
         val now = Instant.now().toString()
         val versions = releases.mapNotNull { r ->
             val cands = r.assets.filter { (n, u) -> n.lowercase().endsWith(".apk") || ".apk" in u.lowercase() || n.lowercase() == "apk" || "apk" in n.lowercase() }
-            val assets = if (kw == null) cands else cands.filter { (n, u) -> kw in n.lowercase() || kw in u.lowercase() }
-                .ifEmpty { if (kw in r.name.lowercase() || kw in r.tag.lowercase()) cands else emptyList() }
+            val assets = if (kw == null) cands else matchKeyword(kw, cands, r)
             if (assets.isEmpty()) return@mapNotNull null
-            val stream = detectStream(assets[0].first, r.tag, r.prerelease)
+            val stream = detectStream(assets[0].first, r.tag, r.prerelease, r.name)
             val tagV = r.tag.takeIf { it.lowercase() !in setOf("latest", "all") }?.let(::extractVersion)
             val ver = extractVersion(assets[0].first) ?: tagV ?: extractVersion(r.name) ?: r.date.ifEmpty { now }.substringBefore('T')
-            val variants = assets.map { (n, u, s) -> AppVariant(determineArch(n), u, s) }.sortedBy { ARCH_ORDER[it.arch] ?: 4 }
-            VersionOption(stream, ver, r.date.substringBefore('T'), variants, r.tag) to dateMillis(r.date)
+            val variants = assets.map { (n, u, s) -> AppVariant(determineArch(n), u, s, n) }.sortedWith(compareBy({ ARCH_ORDER[it.arch] ?: 4 }, { if (X86_NAME.containsMatchIn(it.name)) 1 else 0 }))
+            VersionOption(stream, ver, r.date.substringBefore('T'), variants, r.tag, notes = r.notes?.let(::cleanNotes)?.take(2000).orEmpty()) to dateMillis(r.date)
         }
         if (versions.isEmpty()) return app
         val latest = STREAMS.mapNotNull { st -> versions.filter { it.first.type == st }.maxByOrNull { it.second }?.first }
         val def = latest.firstOrNull { it.type == "Stable" } ?: latest.first()
         val v0 = def.variants.firstOrNull()
+        val counted = releases.sumOf { it.downloads }.takeIf { it > 0 }
+        // The newest release's notes travel with the data, so the detail sheet no longer depends on a
+        // rate-limited per-app API call to fill "What's new".
+        val notes = releases.firstNotNullOfOrNull { it.notes?.takeIf { n -> n.isNotBlank() } } ?: app.releaseNotes
         return app.copy(version = def.version, latestVersion = def.version, downloadUrl = v0?.url?.ifEmpty { null } ?: "#", variants = def.variants,
-            availableVersions = latest, size = v0?.size?.let(::formatSize) ?: app.size)
+            availableVersions = latest, size = v0?.size?.takeIf { it > 0L }?.let(::formatSize) ?: app.size, downloadCount = counted ?: app.downloadCount,
+            releaseNotes = notes)
     }
     // endregion
 
@@ -200,17 +320,22 @@ object CatalogProcessor {
         (rawApps as? JsonArray).orEmpty().mapNotNull(::sanitizeApp).map { processItem(it, mirror) }
 
     fun search(q: String, category: String, sort: SortOption, apps: List<AppItem>): List<AppItem> {
-        val t = q.trim().lowercase()
-        var out = if (t.isEmpty()) apps else apps.map { a ->
-            val n = a.name.lowercase()
-            a to (if (t in n) 10 else 0) + (if (n.startsWith(t)) 5 else 0) + (if (t in a.author.lowercase()) 5 else 0) + (if (t in a.description.lowercase()) 1 else 0) + (if (t in a.id.lowercase()) 2 else 0)
-        }.filter { it.second > 0 }.sortedByDescending { it.second }.map { it.first }
+        val t = q.trim()
+        var out = if (t.isEmpty()) apps else apps.mapNotNull { a ->
+            val inName = a.name.contains(t, ignoreCase = true)
+            val s = (if (inName) 10 else 0) +
+                (if (inName && a.name.startsWith(t, ignoreCase = true)) 5 else 0) +
+                (if (a.author.contains(t, ignoreCase = true)) 5 else 0) +
+                (if (a.description.contains(t, ignoreCase = true)) 1 else 0) +
+                (if (a.id.contains(t, ignoreCase = true)) 2 else 0)
+            if (s > 0) a to s else null
+        }.sortedByDescending { it.second }.map { it.first }
         if (category != "All") out = out.filter(categoryFilter(category))
         return when (sort) {
             SortOption.NAME_ASC -> out.sortedWith { a, b -> collator.compare(a.name, b.name) }
-            SortOption.NAME_DESC -> out.sortedWith { a, b -> collator.compare(b.name, a.name) }
-            SortOption.SIZE_ASC -> out.sortedBy { parseSize(it.size) }
-            SortOption.SIZE_DESC -> out.sortedByDescending { parseSize(it.size) }
+            SortOption.MOST_STARRED -> out.sortedWith(compareByDescending<AppItem> { it.stars ?: -1 }.thenByDescending { it.downloadCount ?: -1L }.thenComparator { a, b -> collator.compare(a.name, b.name) })
+            SortOption.MOST_DOWNLOADED -> out.sortedWith(compareByDescending<AppItem> { it.downloadCount ?: -1L }.thenByDescending { it.stars ?: -1 }.thenComparator { a, b -> collator.compare(a.name, b.name) })
+            SortOption.RECENTLY_UPDATED -> out.sortedWith(compareByDescending<AppItem> { a -> a.availableVersions.maxOfOrNull { it.date.take(10) }.orEmpty() }.thenByDescending { it.stars ?: -1 }.thenComparator { a, b -> collator.compare(a.name, b.name) })
             SortOption.NEWEST -> if (t.isEmpty()) out.reversed() else out
             else -> out
         }
@@ -236,64 +361,106 @@ object CatalogProcessor {
     private fun resolve(ids: List<String>?, map: Map<String, AppItem>) = ids.orEmpty().distinct().mapNotNull(map::get)
     private fun forPlatform(m: ModuleConfig, p: String) = (m.platform ?: "all").lowercase().let { it == "all" || it == p.lowercase() }
 
-    private fun defaultModules(apps: List<AppItem>, seed: Int): List<ModuleConfig> {
+    private val MODULE_TEXT_RES = mapOf(
+        "browse by category" to R.string.relay_browse_by_category,
+        "swipe the cards, then tap one to show only matching apps" to R.string.relay_browse_by_category_sub,
+        "curated spotlight" to R.string.relay_curated_spotlight,
+        "a quick 6-app mix you should not miss" to R.string.relay_curated_spotlight_sub,
+        "recommended app bundles" to R.string.vm_recommended_app_bundles,
+        "install in packs for faster setup" to R.string.store_install_in_packs_sub,
+        "curated picks for your platform" to R.string.vm_curated_picks_for_your_platform,
+        "daily driver kit" to R.string.store_bundle_daily_title,
+        "core apps for your everyday workflow" to R.string.store_bundle_daily_desc,
+        "starter" to R.string.store_bundle_badge_starter,
+        "media escape" to R.string.store_bundle_media_title,
+        "watch, listen, and unwind quickly" to R.string.store_bundle_media_desc,
+        "popular" to R.string.store_bundle_badge_popular,
+        "power user stack" to R.string.store_bundle_power_title,
+        "advanced tools for people who build and tweak" to R.string.store_bundle_power_desc,
+        "pro" to R.string.store_bundle_badge_pro,
+        "recommended apps" to R.string.store_recommended_apps,
+        "hand-picked apps that work great together" to R.string.store_recommended_pack_desc,
+        "hot" to R.string.store_badge_hot,
+        "fresh" to R.string.store_badge_fresh,
+        "classic" to R.string.store_badge_classic,
+    )
+
+    private fun tr(ctx: Context?, text: String): String =
+        if (ctx == null || text.isBlank()) text else MODULE_TEXT_RES[text.trim().lowercase()]?.let { ctx.getString(it) } ?: text
+
+    private fun trOrNull(ctx: Context?, text: String?): String? = text?.let { tr(ctx, it) }
+
+    private fun defaultModules(apps: List<AppItem>, seed: Int, ctx: Context?): List<ModuleConfig> {
         val s = shuffle(apps, seed + 17).map { it.id }
         return listOf(
-            ModuleConfig("default_category_cards", "category_cards", "Browse by Category", "Swipe the cards, then tap one to show only matching apps", insertAfterCategory = 0.0, animation = "confetti"),
-            ModuleConfig("default_curved_showcase", "curved_apps", "Curated Spotlight", "A quick 6-app mix you should not miss", insertAfterCategory = 2.0, animation = "snowfall", appIds = s.take(6)),
-            ModuleConfig("default_recommended_bundles", "recommendation_bundles", "Recommended App Bundles", "Install in packs for faster setup", insertAfterCategory = 4.0, animation = "spark", bundles = listOf(
-                ModuleBundleConfig("default_bundle_daily", "Daily Driver Kit", "Core apps for your everyday workflow", s.subList(0, minOf(3, s.size)), badge = "Starter", icon = "fa-bolt"),
-                ModuleBundleConfig("default_bundle_media", "Media Escape", "Watch, listen, and unwind quickly", s.slice(minOf(3, s.size) until minOf(6, s.size)), badge = "Popular", icon = "fa-photo-film"),
-                ModuleBundleConfig("default_bundle_power", "Power User Stack", "Advanced tools for people who build and tweak", s.slice(minOf(6, s.size) until minOf(9, s.size)), badge = "Pro", icon = "fa-terminal"),
+            ModuleConfig("default_category_cards", "category_cards", ctx?.getString(R.string.relay_browse_by_category) ?: "Browse by Category",
+                ctx?.getString(R.string.relay_browse_by_category_sub) ?: "Swipe the cards, then tap one to show only matching apps", insertAfterCategory = 0.0, animation = "confetti"),
+            ModuleConfig("default_curved_showcase", "curved_apps", ctx?.getString(R.string.relay_curated_spotlight) ?: "Curated Spotlight",
+                ctx?.getString(R.string.relay_curated_spotlight_sub) ?: "A quick 6-app mix you should not miss", insertAfterCategory = 2.0, animation = "snowfall", appIds = s.take(6)),
+            ModuleConfig("default_recommended_bundles", "recommendation_bundles", ctx?.getString(R.string.vm_recommended_app_bundles) ?: "Recommended App Bundles",
+                ctx?.getString(R.string.store_install_in_packs_sub) ?: "Install in packs for faster setup", insertAfterCategory = 4.0, animation = "spark", bundles = listOf(
+                ModuleBundleConfig("default_bundle_daily", ctx?.getString(R.string.store_bundle_daily_title) ?: "Daily Driver Kit", ctx?.getString(R.string.store_bundle_daily_desc) ?: "Core apps for your everyday workflow", s.subList(0, minOf(3, s.size)), badge = ctx?.getString(R.string.store_bundle_badge_starter) ?: "Starter", icon = "fa-bolt"),
+                ModuleBundleConfig("default_bundle_media", ctx?.getString(R.string.store_bundle_media_title) ?: "Media Escape", ctx?.getString(R.string.store_bundle_media_desc) ?: "Watch, listen, and unwind quickly", s.slice(minOf(3, s.size) until minOf(6, s.size)), badge = ctx?.getString(R.string.store_bundle_badge_popular) ?: "Popular", icon = "fa-photo-film"),
+                ModuleBundleConfig("default_bundle_power", ctx?.getString(R.string.store_bundle_power_title) ?: "Power User Stack", ctx?.getString(R.string.store_bundle_power_desc) ?: "Advanced tools for people who build and tweak", s.slice(minOf(6, s.size) until minOf(9, s.size)), badge = ctx?.getString(R.string.store_bundle_badge_pro) ?: "Pro", icon = "fa-terminal"),
             )),
         )
     }
 
-    private fun interlude(m: ModuleConfig, index: Int, apps: List<AppItem>, map: Map<String, AppItem>, seed: Int): Pair<Int, StoreCollection>? {
+    private fun interlude(m: ModuleConfig, index: Int, apps: List<AppItem>, map: Map<String, AppItem>, seed: Int, ctx: Context?): Pair<Int, StoreCollection>? {
         val ins = maxOf(0, floor(m.insertAfterCategory ?: (2.0 + index * 2)).toInt()); val an = anim(m.animation)
+        val mTitle = tr(ctx, m.title); val mSub = trOrNull(ctx, m.subtitle)
         return when (m.type) {
             "category_cards" -> homepageCategoryCards(resolve(m.appIds, map).ifEmpty { apps }).takeIf { it.isNotEmpty() }
-                ?.let { ins to StoreCollection(m.id, m.title, CollectionType.CATEGORY_CARDS, m.subtitle, animation = an, categoryCards = it) }
+                ?.let { ins to StoreCollection(m.id, mTitle, CollectionType.CATEGORY_CARDS, mSub, animation = an, categoryCards = it) }
             "curved_apps" -> {
                 val sel = resolve(m.appIds, map).toMutableList(); val taken = sel.map { it.id }.toMutableSet()
                 for (a in shuffle(apps, seed + index + 41)) { if (sel.size >= 6) break; if (taken.add(a.id)) sel += a }
-                sel.takeIf { it.isNotEmpty() }?.let { ins to StoreCollection(m.id, m.title, CollectionType.BUNDLE, m.subtitle, animation = an, apps = it.take(6)) }
+                sel.takeIf { it.isNotEmpty() }?.let { ins to StoreCollection(m.id, mTitle, CollectionType.BUNDLE, mSub, animation = an, apps = it.take(6)) }
             }
             "recommendation_bundles" -> {
                 val b = m.bundles.orEmpty().mapIndexedNotNull { i, c ->
                     val ap = resolve(c.appIds, map).ifEmpty { return@mapIndexedNotNull null }
-                    val title = c.title.ifEmpty { "Bundle ${i + 1}" }
-                    BundleItem(c.id.ifEmpty { "${m.id}-bundle-$i" }, title, c.description?.ifEmpty { null } ?: "Recommended apps", c.appIds, ap, c.color, c.badge, c.icon, c.monogram?.ifEmpty { null } ?: monogram(title))
+                    val rawTitle = c.title.ifEmpty { ctx?.getString(R.string.store_bundle_num, i + 1) ?: "Bundle ${i + 1}" }
+                    val title = tr(ctx, rawTitle)
+                    val desc = c.description?.ifEmpty { null }?.let { tr(ctx, it) } ?: ctx?.getString(R.string.store_recommended_apps) ?: "Recommended apps"
+                    BundleItem(c.id.ifEmpty { "${m.id}-bundle-$i" }, title, desc, c.appIds, ap, c.color, trOrNull(ctx, c.badge), c.icon, c.monogram?.ifEmpty { null } ?: monogram(rawTitle))
                 }.ifEmpty {
                     val src = resolve(m.appIds, map).ifEmpty { shuffle(apps, seed + index + 67).take(9) }
+                    val badges = listOf(ctx?.getString(R.string.store_badge_hot) ?: "Hot", ctx?.getString(R.string.store_badge_fresh) ?: "Fresh", ctx?.getString(R.string.store_badge_classic) ?: "Classic")
                     (0..2).mapNotNull { i ->
                         val ch = src.drop(i * 3).take(3).takeIf { it.size >= 2 } ?: return@mapNotNull null
-                        BundleItem("${m.id}-bundle-$i", "Recommended Pack ${i + 1}", "Hand-picked apps that work great together", ch.map { it.id }, ch, null,
-                            listOf("Hot", "Fresh", "Classic")[i], listOf("fa-wand-magic-sparkles", "fa-headphones", "fa-rocket")[i], monogram("Recommended Pack ${i + 1}"))
+                        val packTitle = ctx?.getString(R.string.store_recommended_pack_num, i + 1) ?: "Recommended Pack ${i + 1}"
+                        val packDesc = ctx?.getString(R.string.store_recommended_pack_desc) ?: "Hand-picked apps that work great together"
+                        BundleItem("${m.id}-bundle-$i", packTitle, packDesc, ch.map { it.id }, ch, null,
+                            badges[i], listOf("fa-wand-magic-sparkles", "fa-headphones", "fa-rocket")[i], monogram("Recommended Pack ${i + 1}"))
                     }
                 }
-                b.takeIf { it.isNotEmpty() }?.let { ins to StoreCollection(m.id, m.title, CollectionType.RECOMMENDATION_BUNDLES, m.subtitle, animation = an, bundles = it) }
+                b.takeIf { it.isNotEmpty() }?.let { ins to StoreCollection(m.id, mTitle, CollectionType.RECOMMENDATION_BUNDLES, mSub, animation = an, bundles = it) }
             }
             else -> null
         }
     }
 
-    fun storefront(all: List<AppItem>, platform: String, modules: List<ModuleConfig> = emptyList(), seed: Int = dailySeed()): List<StoreCollection> {
+    fun storefront(all: List<AppItem>, platform: String, modules: List<ModuleConfig> = emptyList(), seed: Int = dailySeed(), ctx: Context? = null): List<StoreCollection> {
         val apps = all.filter { it.platform.equals(platform, true) }
         if (apps.isEmpty()) return emptyList()
         val map = apps.associateBy { it.id }
         val byCat = LinkedHashMap<String, MutableList<AppItem>>(); val byTag = LinkedHashMap<String, MutableList<AppItem>>()
-        apps.forEach { a -> if (a.category != "All") byCat.getOrPut(a.category) { mutableListOf() } += a; a.tags.forEach { byTag.getOrPut(it) { mutableListOf() } += a } }
+        apps.forEach { a -> val c = canonicalCategory(a.category); if (c != "All") byCat.getOrPut(c) { mutableListOf() } += a; a.tags.forEach { byTag.getOrPut(it) { mutableListOf() } += a } }
         val out = mutableListOf(
-            StoreCollection("hero_daily", "Featured Today", CollectionType.HERO, apps = shuffle(apps, seed).take(5)),
-            StoreCollection("recommended_daily", "Recommended For You", CollectionType.SWIMLANE, apps = shuffle(apps, seed + 1).take(10)),
-            StoreCollection("new_updated", "New & Updated", CollectionType.SWIMLANE, apps = apps.reversed().take(12), totalAppCount = minOf(apps.size, 18)),
+            StoreCollection("hero_daily", ctx?.getString(R.string.relay_featured_today) ?: "Featured Today", CollectionType.HERO, apps = shuffle(apps, seed).take(5)),
+            StoreCollection("recommended_daily", ctx?.getString(R.string.relay_recommended_for_you) ?: "Recommended For You", CollectionType.SWIMLANE, apps = shuffle(apps, seed + 1).take(10)),
+            StoreCollection("new_updated", ctx?.getString(R.string.store_new_updated) ?: "New & Updated", CollectionType.SWIMLANE, apps = apps.reversed().take(12), totalAppCount = minOf(apps.size, 18)),
         )
-        val rows = byCat.filter { it.value.size >= 3 }.map { (c, l) -> StoreCollection("cat_${c.lowercase()}", "Top in $c", CollectionType.SWIMLANE, filter = c, apps = l.take(12)) }
-        var active = modules.filter { forPlatform(it, platform) && it.type != "update_pills" }.ifEmpty { defaultModules(apps, seed) }
-        if (active.none { it.type == "category_cards" }) active = listOf(ModuleConfig("default_category_cards_${platform.lowercase()}", "category_cards", "Browse by Category",
-            "Swipe the cards, then tap one to show only matching apps", insertAfterCategory = 0.0, animation = "confetti")) + active
-        val inter = active.filter { forPlatform(it, platform) }.mapIndexedNotNull { i, m -> interlude(m, i, apps, map, seed) }.sortedBy { it.first }
+        val rows = byCat.filter { it.value.size >= 3 }.map { (c, l) ->
+            val catTitle = localizedCategory(ctx, c)
+            StoreCollection("cat_${c.lowercase()}", ctx?.getString(R.string.relay_top_in_category, catTitle) ?: "Top in $c", CollectionType.SWIMLANE, filter = c, apps = l.take(12))
+        }
+        var active = modules.filter { forPlatform(it, platform) && it.type != "update_pills" }.ifEmpty { defaultModules(apps, seed, ctx) }
+        if (active.none { it.type == "category_cards" }) active = listOf(ModuleConfig("default_category_cards_${platform.lowercase()}", "category_cards",
+            ctx?.getString(R.string.relay_browse_by_category) ?: "Browse by Category",
+            ctx?.getString(R.string.relay_browse_by_category_sub) ?: "Swipe the cards, then tap one to show only matching apps", insertAfterCategory = 0.0, animation = "confetti")) + active
+        val inter = active.filter { forPlatform(it, platform) }.mapIndexedNotNull { i, m -> interlude(m, i, apps, map, seed, ctx) }.sortedBy { it.first }
         var ii = 0
         while (ii < inter.size && inter[ii].first <= 0) out += inter[ii++].second
         rows.forEachIndexed { n, r -> out += r; while (ii < inter.size && n + 1 >= inter[ii].first) out += inter[ii++].second }
@@ -306,12 +473,15 @@ object CatalogProcessor {
             while (at < out.size && cats < 3) { if (out[at].id.startsWith("cat_")) cats++; at++ }
             val top = starred.take(12); val topIds = top.map { it.id }.toSet()
             out.addAll(at, listOfNotNull(
-                StoreCollection("most_popular", "Most popular", CollectionType.RANKED, "The most starred on GitHub", apps = top),
+                StoreCollection("most_popular", ctx?.getString(R.string.relay_most_popular) ?: "Most popular", CollectionType.RANKED, ctx?.getString(R.string.relay_most_starred_github) ?: "The most starred on GitHub", apps = top),
                 starred.asReversed().filter { it.id !in topIds }.take(12).takeIf { it.size >= 6 }
-                    ?.let { StoreCollection("hidden_gems", "Hidden gems", CollectionType.RANKED, "Fewest stars, worth a look", apps = it) },
+                    ?.let { StoreCollection("hidden_gems", ctx?.getString(R.string.relay_hidden_gems) ?: "Hidden gems", CollectionType.RANKED, ctx?.getString(R.string.relay_hidden_gems_sub) ?: "Fewest stars, worth a look", apps = it) },
             ))
         }
-        shuffle(byTag.keys.toList(), seed + 2).take(2).forEach { t -> byTag.getValue(t).takeIf { it.size >= 3 }?.let { out += StoreCollection("tag_${t.lowercase()}", "Curated: $t", CollectionType.SWIMLANE, filter = t, apps = it.take(12)) } }
+        shuffle(byTag.keys.toList(), seed + 2).take(2).forEach { t -> byTag.getValue(t).takeIf { it.size >= 3 }?.let {
+            val tagTitle = localizedCategory(ctx, t)
+            out += StoreCollection("tag_${t.lowercase()}", ctx?.getString(R.string.store_curated_tag, tagTitle) ?: "Curated: $t", CollectionType.SWIMLANE, filter = t, apps = it.take(12))
+        } }
         return out
     }
     // endregion

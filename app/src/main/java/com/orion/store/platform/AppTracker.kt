@@ -22,9 +22,11 @@ import androidx.core.content.FileProvider
 import androidx.core.content.pm.PackageInfoCompat
 import androidx.core.graphics.drawable.toBitmap
 import androidx.core.net.toUri
+import com.orion.store.R
 import com.orion.store.data.Clash
 import com.orion.store.data.Net
 import com.orion.store.data.installArgs
+import com.orion.store.data.isVersionCodeDowngrade
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -58,7 +60,9 @@ object ResultHost {
     var launch: ((Intent, (Int, Intent?) -> Unit) -> Unit)? = null
     suspend fun run(i: Intent): Pair<Int, Intent?> = suspendCancellableCoroutine { c ->
         val l = launch ?: return@suspendCancellableCoroutine c.resume(Activity.RESULT_CANCELED to null)
-        try { l(i) { code, data -> if (c.isActive) c.resume(code to data) } } catch (_: ActivityNotFoundException) { c.resume(Activity.RESULT_CANCELED to null) }
+        try { l(i) { code, data -> if (c.isActive) c.resume(code to data) } } catch (t: Throwable) {
+            if (c.isActive) c.resume(Activity.RESULT_CANCELED to Intent().putExtra("host_err", t.javaClass.simpleName))
+        }
     }
 }
 
@@ -72,7 +76,7 @@ private val DANGEROUS = setOf(
 )
 
 /** Native port of AppTrackerPlugin.java. Download engine lives in [Downloads]. */
-class AppTracker(private val ctx: Context) {
+class AppTracker(val ctx: Context) {
     private val pm = ctx.packageManager
     private val GRANTED = PackageManager.PERMISSION_GRANTED
 
@@ -154,9 +158,19 @@ class AppTracker(private val ctx: Context) {
 
     fun archivePackage(f: File): String? = (if (isValidApk(f)) f else Bundles.parts(ctx, f).firstOrNull())?.let { runCatching { pm.getPackageArchiveInfo(it.absolutePath, 0)?.packageName }.getOrNull() }
 
+    /** Returns `(packageName, archiveVersionCode to installedVersionCode)` when [f] has a lower versionCode than the installed package. */
+    fun downgradeOf(f: File): Pair<String, Pair<Long, Long>>? = runCatching {
+        val apkFile = if (isValidApk(f)) f else Bundles.parts(ctx, f).firstOrNull() ?: return null
+        val apk = pm.getPackageArchiveInfo(apkFile.absolutePath, 0) ?: return null
+        val cur = runCatching { pm.getPackageInfo(apk.packageName, 0) }.getOrNull() ?: return null
+        val ac = PackageInfoCompat.getLongVersionCode(apk); val ic = PackageInfoCompat.getLongVersionCode(cur)
+        if (isVersionCodeDowngrade(ac, ic)) apk.packageName to (ac to ic) else null
+    }.getOrNull()
+
     private fun isSys(ai: ApplicationInfo) = ai.flags and ApplicationInfo.FLAG_SYSTEM != 0
 
     suspend fun install(fileName: String, pref: String, pkg: String) {
+        if (pkg.contains("shizuku", true) && (root || shizukuRunning())) { installShizuku(fileName, false); return }
         val f = Downloads.file(fileName) ?: throw NativeError("INVALID_FILE_NAME")
         repeat(5) { if (!f.exists() || f.length() == 0L) delay(200) }
         if (!f.exists()) throw NativeError("FILE_MISSING")
@@ -178,13 +192,20 @@ class AppTracker(private val ctx: Context) {
                 ?: handlers.firstOrNull { "packageinstaller" in it.packageName } ?: handlers.firstOrNull { isSys(it.applicationInfo) }
         }
         // Orion is an installer too now: never offer itself for the store's own installs
-        val intent = pick?.let { Intent(base).setClassName(it.packageName, it.name) } ?: Intent.createChooser(base, "Install App")
+        val intent = pick?.let { Intent(base).setPackage(it.packageName) } ?: Intent.createChooser(base, ctx.getString(R.string.apptracker_install_app))
             .putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, arrayOf(android.content.ComponentName(ctx, com.orion.store.ui.ApkInstallActivity::class.java)))
-        when (ResultHost.run(intent).first) {
-            Activity.RESULT_OK -> Unit
-            Activity.RESULT_CANCELED -> throw NativeError("INSTALL_CANCELED")
-            else -> throw NativeError("INSTALL_FAILED")
+        val t0 = android.os.SystemClock.elapsedRealtime()
+        val (code, data) = ResultHost.run(intent)
+        val elapsed = android.os.SystemClock.elapsedRealtime() - t0
+        val launched = data?.hasExtra("host_err") != true
+        if (code == Activity.RESULT_OK) return
+        // Android 8 / OEM installers (e.g. EMUI) sometimes reject ACTION_VIEW for FileProvider APKs; fall back to a PackageInstaller session
+        if (!launched || code != Activity.RESULT_CANCELED || elapsed < 350L) {
+            val (status, msg) = SessionInstall.commit(ctx, parts, archivePackage(parts[0]), ask = true)
+            if (status == android.content.pm.PackageInstaller.STATUS_SUCCESS || status == android.content.pm.PackageInstaller.STATUS_PENDING_USER_ACTION) return
+            throw NativeError(msg ?: "INSTALL_FAILED")
         }
+        throw NativeError("INSTALL_CANCELED")
     }
 
     @Suppress("DEPRECATION")
@@ -192,6 +213,14 @@ class AppTracker(private val ctx: Context) {
         .flatMap { a -> listOf("content://orion/a.apk", "file:///a.apk").map { Intent(a).setDataAndType(it.toUri(), APK_MIME) } }
         .flatMap { pm.queryIntentActivities(it, 0) }.map { it.activityInfo }.distinctBy { it.packageName }.filter { it.packageName != ctx.packageName }
         .map { Installer(it.packageName, it.loadLabel(pm).toString(), isSys(it.applicationInfo)) }
+        .let { found ->
+            val extra = runCatching { pm.getInstalledApplications(0) }.getOrDefault(emptyList()).mapNotNull { ai ->
+                val label = ai.loadLabel(pm).toString()
+                if (ai.packageName == ctx.packageName || found.any { it.packageName == ai.packageName }) null
+                else if (ai.packageName.contains("shizuku", true) || label.contains("shizuku", true)) Installer(ai.packageName, label, isSys(ai)) else null
+            }
+            found + extra
+        }
         .sortedWith(compareBy({ !it.isSystem }, { it.label.lowercase() }, { it.packageName }))
 
     fun icon(pkg: String): Bitmap? = runCatching { pm.getApplicationIcon(pkg).toBitmap(144, 144) }.getOrNull()
@@ -212,7 +241,7 @@ class AppTracker(private val ctx: Context) {
     suspend fun requestElevated() {
         if (root) return
         try {
-            if (!Shizuku.pingBinder()) throw NativeError("Shizuku is NOT running. Start Shizuku app first.")
+            if (!Shizuku.pingBinder()) throw NativeError(ctx.getString(R.string.apptracker_shizuku_is_not_running_start_shizuku))
             if (Shizuku.checkSelfPermission() == GRANTED) return
             val ok = suspendCancellableCoroutine { c ->
                 val l = object : Shizuku.OnRequestPermissionResultListener {
@@ -224,8 +253,8 @@ class AppTracker(private val ctx: Context) {
                 Shizuku.addRequestPermissionResultListener(l); Shizuku.requestPermission(SHIZUKU_CODE)
                 c.invokeOnCancellation { Shizuku.removeRequestPermissionResultListener(l) }
             }
-            if (!ok) throw NativeError("User denied Shizuku permission.")
-        } catch (e: NativeError) { throw e } catch (e: Throwable) { throw NativeError("Shizuku Error (Check Manifest/Provider): ${e.message}") }
+            if (!ok) throw NativeError(ctx.getString(R.string.apptracker_user_denied_shizuku_permission))
+        } catch (e: NativeError) { throw e } catch (e: Throwable) { throw NativeError(ctx.getString(R.string.apptracker_shizuku_error_check_manifest_provider, e.message)) }
     }
 
     private fun sh(cmd: String): Process = if (root) Runtime.getRuntime().exec(arrayOf("su", "-c", cmd)) else Shizuku::class.java
@@ -238,38 +267,62 @@ class AppTracker(private val ctx: Context) {
     suspend fun runPrivileged(cmd: String): String = withContext(Dispatchers.IO) {
         requireShizuku()
         val p = sh(cmd); val out = p.inputStream.bufferedReader().readText(); val code = p.waitFor()
-        if (code != 0) throw NativeError("${out.trim()} ${p.err()}".trim().ifEmpty { "Command failed ($code)" })
+        if (code != 0) throw NativeError("${out.trim()} ${p.err()}".trim().ifEmpty { ctx.getString(R.string.apptracker_command_failed_code, code) })
         out
     }
 
     private fun requireShizuku() {
         if (root) return
-        if (!shizukuRunning()) throw NativeError("Shizuku not running")
-        if (Shizuku.checkSelfPermission() != GRANTED) throw NativeError("Shizuku permission missing")
+        if (!shizukuRunning()) throw NativeError(ctx.getString(R.string.apptracker_shizuku_not_running))
+        if (Shizuku.checkSelfPermission() != GRANTED) throw NativeError(ctx.getString(R.string.apptracker_shizuku_permission_missing))
     }
+
+    private fun streamDropped(msg: String?) = msg != null && (msg.contains("stream closed", true) || msg.contains("broken pipe", true))
 
     /** Streams the APK into `pm install`. Root also records Orion as the installer, so Android's "App details in store" and update ownership point here. */
     suspend fun installShizuku(fileName: String, lock: Boolean = false, opts: Collection<String> = emptyList()) = withContext(Dispatchers.IO) {
         val raw = resolve(fileName)
         val parts = Bundles.parts(ctx, raw)
         if (parts.isEmpty()) throw NativeError("CORRUPT_APK")
-        if (parts.size > 1) { installMany(parts, opts); return@withContext }
+        if (parts.size > 1) {
+            try { installMany(parts, opts) } catch (e: Exception) {
+                if (!streamDropped(e.message)) throw e
+                val (status, msg) = SessionInstall.commit(ctx, parts, null, true)
+                if (status != android.content.pm.PackageInstaller.STATUS_SUCCESS && status != android.content.pm.PackageInstaller.STATUS_PENDING_USER_ACTION)
+                    throw NativeError(msg ?: e.message ?: "Stream closed")
+            }
+            return@withContext
+        }
         val f = parts[0]
         // A process the background updater started gets Shizuku's binder a moment after launch
         if (!root) for (i in 0 until 30) { if (shizukuRunning()) break; delay(100) }
         requireShizuku()
         val owner = if (root) " -i ${ctx.packageName}" + if (lock && Build.VERSION.SDK_INT >= 34) " --update-ownership" else "" else ""
         val args = installArgs(opts, Build.VERSION.SDK_INT, owner)
-        fun attempt(flags: String) = sh("pm install -r$flags -S ${f.length()}").let { p ->
-            p.outputStream.use { o -> f.inputStream().use { it.copyTo(o) } }
+        fun attempt(flags: String): Pair<Int, String> {
+            val p = sh("pm install -r$flags -S ${f.length()}")
+            try {
+                p.outputStream.use { o -> f.inputStream().use { it.copyTo(o) } }
+            } catch (e: java.io.IOException) {
+                runCatching { p.destroy() }
+                return -1 to (e.message ?: "Stream closed")
+            }
             // pm prints "Failure [INSTALL_FAILED_...]" on stdout, the part that says why
             val out = p.inputStream.bufferedReader().readText(); val code = p.waitFor()
-            (if (code == 0 && "Failure" in out) 1 else code) to "${out.trim()} ${p.err()}".trim()
+            return (if (code == 0 && "Failure" in out) 1 else code) to "${out.trim()} ${p.err()}".trim()
         }
         var (code, err) = attempt(args)
-        // Some ROMs ship a pm without --update-ownership: install anyway rather than fail the update
+        // Some ROMs ship a pm without --update-ownership or --user current: strip unsupported flags cleanly rather than failing
         if (code != 0 && "update-ownership" in err) attempt(args.replace(" --update-ownership", "")).let { code = it.first; err = it.second }
-        if (code != 0) throw NativeError("Install failed (Code $code): $err")
+        if (code != 0 && "--user" in err && " --user current" in args) attempt(args.replace(" --user current", "")).let { code = it.first; err = it.second }
+        // Shizuku's stdin pipe closes on large APKs. One retry, then the system session, which does not use that pipe.
+        if (code != 0 && streamDropped(err)) attempt(args).let { code = it.first; err = it.second }
+        if (code != 0 && streamDropped(err)) {
+            val (status, msg) = SessionInstall.commit(ctx, listOf(f), null, true)
+            if (status == android.content.pm.PackageInstaller.STATUS_SUCCESS || status == android.content.pm.PackageInstaller.STATUS_PENDING_USER_ACTION) return@withContext
+            throw NativeError(msg ?: ctx.getString(R.string.apptracker_install_failed_code, code, err))
+        }
+        if (code != 0) throw NativeError(ctx.getString(R.string.apptracker_install_failed_code, code, err))
     }
 
     /** Split bundles: pm install-create, then one stdin write per APK, then commit. */
@@ -298,9 +351,9 @@ class AppTracker(private val ctx: Context) {
 
     /** Root: reinstalls an app's own APKs with Orion as installer. Same signature and version, so data stays; Orion then owns its updates. */
     suspend fun adopt(pkg: String) = withContext(Dispatchers.IO) {
-        val dir = File(pm.getApplicationInfo(pkg, 0).sourceDir).parent ?: throw NativeError("No APK path")
+        val dir = File(pm.getApplicationInfo(pkg, 0).sourceDir).parent ?: throw NativeError(ctx.getString(R.string.apptracker_no_apk_path))
         val p = sh("pm install -r -i ${ctx.packageName} \"$dir\"/*.apk")
-        val code = p.waitFor(); if (code != 0) throw NativeError("Adopt failed (Code $code): ${p.err()}")
+        val code = p.waitFor(); if (code != 0) throw NativeError(ctx.getString(R.string.apptracker_adopt_failed_code, code, p.err()))
     }
 
     /** Root or Shizuku: user apps Orion did not install, as package to installer label. */
@@ -309,13 +362,25 @@ class AppTracker(private val ctx: Context) {
         runCatching {
             if (isSys(pm.getApplicationInfo(p, 0))) return@runCatching null
             val by = if (Build.VERSION.SDK_INT >= 30) pm.getInstallSourceInfo(p).installingPackageName else pm.getInstallerPackageName(p)
-            if (by == ctx.packageName) null else p to (by?.let { runCatching { pm.getApplicationLabel(pm.getApplicationInfo(it, 0)).toString() }.getOrDefault(it) } ?: "Sideloaded")
+            if (by == ctx.packageName) null else p to (by?.let { runCatching { pm.getApplicationLabel(pm.getApplicationInfo(it, 0)).toString() }.getOrDefault(it) } ?: ctx.getString(R.string.apptracker_sideloaded))
         }.getOrNull()
     }.toMap()
 
+    /**
+     * Clears one app's caches through the elevated shell. Cache and code-cache only: an app's data
+     * directory is never touched, so nothing the user saved can be lost. Returns roughly what was freed.
+     */
+    suspend fun clearAppCache(pkg: String): Long = withContext(Dispatchers.IO) {
+        if (!pkg.matches(Regex("[A-Za-z0-9_.]+"))) throw NativeError(ctx.getString(R.string.apptracker_invalid_package_name))
+        requireShizuku()
+        val before = runCatching { runPrivileged("du -sk /data/data/$pkg/cache 2>/dev/null | cut -f1").trim().toLongOrNull() }.getOrNull() ?: 0L
+        runPrivileged("rm -rf /data/data/$pkg/cache/* /data/data/$pkg/code_cache/* 2>/dev/null || true")
+        before * 1024L
+    }
+
     /** Frees cache across every app at once: Android trims until the requested space is free. */
     suspend fun trimCaches() = withContext(Dispatchers.IO) {
-        requireShizuku(); val p = sh("pm trim-caches 1024G"); if (p.waitFor() != 0) throw NativeError("Trim failed: ${p.err()}")
+        requireShizuku(); val p = sh("pm trim-caches 1024G"); if (p.waitFor() != 0) throw NativeError(ctx.getString(R.string.apptracker_trim_failed, p.err()))
     }
 
     /** Every installed package with its info. One list call can fail on OEM builds with many apps (oversized binder reply),
@@ -334,25 +399,91 @@ class AppTracker(private val ctx: Context) {
         }
     }
 
-    /** Every app on the phone, removed-for-this-user ones included, for Debloat. */
+    /** Every app on the phone, removed-for-this-user or disabled ones included, for Debloat. */
     @Suppress("DEPRECATION")
     suspend fun systemApps(): List<SysApp> = withContext(Dispatchers.IO) {
-        pm.getInstalledApplications(PackageManager.MATCH_UNINSTALLED_PACKAGES).filter { it.packageName != ctx.packageName }.map { ai ->
-            SysApp(ai.packageName, runCatching { pm.getApplicationLabel(ai).toString() }.getOrDefault(ai.packageName),
-                ai.flags and ApplicationInfo.FLAG_INSTALLED != 0, ai.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0)
+        pm.getInstalledApplications(PackageManager.MATCH_UNINSTALLED_PACKAGES)
+            .filter { !it.packageName.isNullOrBlank() && it.packageName != ctx.packageName }
+            .map { ai ->
+                val active = (ai.flags and ApplicationInfo.FLAG_INSTALLED != 0) && ai.enabled
+                SysApp(ai.packageName, runCatching { pm.getApplicationLabel(ai).toString() }.getOrDefault(ai.packageName),
+                    active, ai.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0)
+            }
+    }
+
+    /** Removes or restores a system/user package. Falls back to `pm disable-user --user 0` when non-root Shizuku is blocked from user uninstalls. Returns true if uninstalled/restored, false if disabled instead. */
+    suspend fun toggleSystemApp(pkg: String, enable: Boolean): Boolean = withContext(Dispatchers.IO) {
+        val cleanPkg = validateDebloatPackage(pkg)
+            ?: throw NativeError(ctx.getString(R.string.apptracker_missing_package_name))
+        requireShizuku()
+        fun runCmd(cmd: String): Pair<Int, String> {
+            val p = sh(cmd)
+            val out = p.inputStream.bufferedReader().readText()
+            val err = p.err()
+            val exit = p.waitFor()
+            return exit to "${out.trim()} $err".trim()
+        }
+        fun failed(exit: Int, msg: String) = exit != 0 || "Failure" in msg || "Exception" in msg
+        if (!enable) {
+            val (exit, msg) = runCmd("pm uninstall -k --user 0 $cleanPkg")
+            if (!failed(exit, msg)) return@withContext true
+            val low = msg.lowercase()
+            if (!root && ("only root" in low || "delete_failed" in low || "securityexception" in low || "not allowed" in low || exit != 0)) {
+                val (dExit, dMsg) = runCmd("pm disable-user --user 0 $cleanPkg")
+                if (!failed(dExit, dMsg)) return@withContext false
+            }
+            throw NativeError(ctx.getString(R.string.apptracker_operation_failed_code, exit, msg.trim()))
+        } else {
+            val existing = runCatching { pm.getApplicationInfo(cleanPkg, PackageManager.MATCH_UNINSTALLED_PACKAGES) }.getOrNull()
+            val isPresent = existing != null && (existing.flags and ApplicationInfo.FLAG_INSTALLED) != 0
+            if (!isPresent) {
+                var (exit, msg) = runCmd("cmd package install-existing --user 0 $cleanPkg")
+                if (failed(exit, msg)) runCmd("cmd package install-existing $cleanPkg").let { exit = it.first; msg = it.second }
+                if (failed(exit, msg)) throw NativeError(formatRestoreError(ctx, cleanPkg, root, exit, msg))
+            }
+            val enabledNow = runCatching { pm.getApplicationInfo(cleanPkg, 0).enabled }.getOrDefault(false)
+            if (!enabledNow) {
+                var last = 0 to ""
+                for (cmd in debloatEnableCommands(cleanPkg)) {
+                    val res = runCmd(cmd)
+                    last = res
+                    if (!failed(res.first, res.second)) return@withContext true
+                    val nowEnabled = runCatching { pm.getApplicationInfo(cleanPkg, 0).enabled }.getOrDefault(false)
+                    if (nowEnabled) return@withContext true
+                }
+                throw NativeError(formatRestoreError(ctx, cleanPkg, root, last.first, last.second))
+            }
+            true
         }
     }
 
-    suspend fun toggleSystemApp(pkg: String, enable: Boolean) = withContext(Dispatchers.IO) {
-        requireShizuku()
-        val p = sh(if (enable) "cmd package install-existing $pkg" else "pm uninstall -k --user 0 $pkg")
-        // pm reports "Failure [...]" on stdout, and some ROMs still exit 0
-        val out = p.inputStream.bufferedReader().readText(); val exit = p.waitFor()
-        if (exit != 0 || "Failure" in out) throw NativeError("Operation failed (Code $exit): ${out.trim()} ${p.err()}".trim())
+    companion object {
+        internal fun validateDebloatPackage(pkg: String?): String? {
+            val clean = pkg?.trim().orEmpty()
+            if (clean.isEmpty() || clean.equals("null", ignoreCase = true) || '.' !in clean || !clean.matches(Regex("[A-Za-z0-9_.]+"))) {
+                return null
+            }
+            return clean
+        }
+
+        internal fun debloatEnableCommands(pkg: String): List<String> = listOf(
+            "pm enable --user 0 $pkg",
+            "pm default-state --user 0 $pkg",
+            "pm enable $pkg",
+            "cmd package install-existing --user 0 $pkg",
+        )
+
+        internal fun formatRestoreError(ctx: Context, pkg: String, root: Boolean, exit: Int, msg: String): String {
+            val low = msg.lowercase()
+            if (!root && ("securityexception" in low || "cannot change component state" in low)) {
+                return ctx.getString(R.string.apptracker_restore_blocked_shizuku, pkg)
+            }
+            return ctx.getString(R.string.apptracker_operation_failed_code, exit, msg.trim())
+        }
     }
 
     suspend fun revokePermission(pkg: String, perm: String) = withContext(Dispatchers.IO) {
-        requireShizuku(); if (sh("pm revoke $pkg $perm").waitFor() != 0) throw NativeError("Revoke failed. App might crash or restart.")
+        requireShizuku(); if (sh("pm revoke $pkg $perm").waitFor() != 0) throw NativeError(ctx.getString(R.string.apptracker_revoke_failed_app_might_crash_or))
     }
 
     @Suppress("DEPRECATION")
@@ -366,12 +497,12 @@ class AppTracker(private val ctx: Context) {
             // Note: falls back to app-private Downloads when public storage is not writable (scoped storage), path stays readable for hashing
             val out = runCatching { File(ai.sourceDir).copyTo(dest, true) }.getOrElse { File(ai.sourceDir).copyTo(File(Downloads.dir(), name), true) }
             out.absolutePath
-        } catch (e: Exception) { throw NativeError("Extraction failed: ${e.message}") }
+        } catch (e: Exception) { throw NativeError(ctx.getString(R.string.apptracker_extraction_failed, e.message)) }
     }
 
     fun hash(path: String): String {
-        val f = File(path); if (!f.exists()) throw NativeError("File not found")
-        return hashOrNull(f) ?: throw NativeError("Hash failed")
+        val f = File(path); if (!f.exists()) throw NativeError(ctx.getString(R.string.apptracker_file_not_found))
+        return hashOrNull(f) ?: throw NativeError(ctx.getString(R.string.apptracker_hash_failed))
     }
 
     private fun hashOrNull(f: File): String? = runCatching {
@@ -382,7 +513,7 @@ class AppTracker(private val ctx: Context) {
 
     /** Returns (httpStatus, body), mirrors uploadVirusTotalFile including the 32 MB upload_url hop. */
     suspend fun vtUpload(path: String, apiKey: String): Pair<Int, String> = withContext(Dispatchers.IO) {
-        if (path.isEmpty() || apiKey.isEmpty()) throw NativeError("Missing args")
+        if (path.isEmpty() || apiKey.isEmpty()) throw NativeError(ctx.getString(R.string.apptracker_missing_args))
         val f = File(path).canonicalFile; if (!f.exists() || !f.canRead()) throw NativeError("FILE_MISSING")
         var uploadUrl = "https://www.virustotal.com/api/v3/files"
         if (f.length() >= 32L * 1024 * 1024) {
@@ -390,17 +521,17 @@ class AppTracker(private val ctx: Context) {
             try {
                 c.newCall(Request.Builder().url("https://www.virustotal.com/api/v3/files/upload_url").header("x-apikey", apiKey).header("Accept", "application/json").build()).execute().use { r ->
                     val b = r.body.string()
-                    if (!r.isSuccessful) return@withContext r.code to b.ifEmpty { "Failed to retrieve upload URL" }
+                    if (!r.isSuccessful) return@withContext r.code to b.ifEmpty { ctx.getString(R.string.apptracker_failed_to_retrieve_upload_url) }
                     uploadUrl = com.orion.store.data.json.parseToJsonElement(b).jsonObject["data"]!!.jsonPrimitive.content
                 }
-            } catch (e: Exception) { throw NativeError("Failed to obtain VirusTotal upload URL: ${e.message}") }
+            } catch (e: Exception) { throw NativeError(ctx.getString(R.string.apptracker_failed_to_obtain_virustotal_upload_url, e.message)) }
         }
         val c = Net.client.newBuilder().callTimeout(0, TimeUnit.MILLISECONDS).connectTimeout(30, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).writeTimeout(0, TimeUnit.MILLISECONDS).build()
         val body = MultipartBody.Builder("----orionvt" + System.currentTimeMillis()).setType(MultipartBody.FORM)
             .addFormDataPart("file", f.name, f.asRequestBody(APK_MIME.toMediaType())).build()
         try {
             c.newCall(Request.Builder().url(uploadUrl).post(body).header("x-apikey", apiKey).header("Accept", "application/json").build()).execute().use { it.code to it.body.string() }
-        } catch (e: Exception) { throw NativeError(e.message ?: "Upload failed") }
+        } catch (e: Exception) { throw NativeError(e.message ?: ctx.getString(R.string.apptracker_upload_failed)) }
     }
 
     /** Walks shared storage hashing files over 1 KB, emitting batches of 50 (scanResultBatch / scanComplete). */
@@ -452,23 +583,23 @@ class AppTracker(private val ctx: Context) {
     @Suppress("DEPRECATION")
     suspend fun exportFile(name: String): String = withContext(Dispatchers.IO) {
         val src = Downloads.file(name) ?: throw NativeError("INVALID_FILE_NAME")
-        if (!src.exists()) throw NativeError("File not found")
+        if (!src.exists()) throw NativeError(ctx.getString(R.string.apptracker_file_not_found))
         try {
             val pub = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).apply { mkdirs() }
             val dot = name.lastIndexOf('.'); val stem = if (dot > 0) name.take(dot) else name; val ext = if (dot > 0) name.substring(dot) else ""
             var dest = File(pub, name); var i = 1
             while (dest.exists()) dest = File(pub, "${stem}_${i++}$ext")
             src.copyTo(dest)
-            if (dest.length() != src.length()) throw NativeError("Verification failed")
+            if (dest.length() != src.length()) throw NativeError(ctx.getString(R.string.apptracker_verification_failed))
             src.delete(); dest.absolutePath
-        } catch (e: NativeError) { throw e } catch (e: Exception) { throw NativeError("Export failed: ${e.message}") }
+        } catch (e: NativeError) { throw e } catch (e: Exception) { throw NativeError(ctx.getString(R.string.apptracker_export_failed, e.message)) }
     }
 
     suspend fun saveFile(content: String, fileName: String) {
         val i = Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/octet-stream").putExtra(Intent.EXTRA_TITLE, fileName)
         val (code, data) = ResultHost.run(i)
-        val uri: Uri = data?.data?.takeIf { code == Activity.RESULT_OK } ?: throw NativeError("Cancelled")
-        withContext(Dispatchers.IO) { (ctx.contentResolver.openOutputStream(uri) ?: throw NativeError("Stream error")).use { it.write(content.toByteArray()) } }
+        val uri: Uri = data?.data?.takeIf { code == Activity.RESULT_OK } ?: throw NativeError(ctx.getString(R.string.apptracker_cancelled))
+        withContext(Dispatchers.IO) { (ctx.contentResolver.openOutputStream(uri) ?: throw NativeError(ctx.getString(R.string.apptracker_stream_error))).use { it.write(content.toByteArray()) } }
     }
 
     fun setHighRefreshRate(a: Activity, enable: Boolean) {
@@ -485,7 +616,7 @@ class AppTracker(private val ctx: Context) {
     fun share(title: String, text: String, url: String) = ctx.startActivity(
         Intent.createChooser(Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_TEXT, "$text $url").setType("text/plain"), title).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
 
-    fun launch(pkg: String) = ctx.startActivity((pm.getLaunchIntentForPackage(pkg) ?: pm.getLeanbackLaunchIntentForPackage(pkg) ?: throw NativeError("App not found")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    fun launch(pkg: String) = ctx.startActivity((pm.getLaunchIntentForPackage(pkg) ?: pm.getLeanbackLaunchIntentForPackage(pkg) ?: throw NativeError(ctx.getString(R.string.apptracker_app_not_found))).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     fun uninstall(pkg: String) = ctx.startActivity(Intent(Intent.ACTION_DELETE, "package:$pkg".toUri()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
 
     /** Android's own uninstall prompt, returning once the user answered it. */
@@ -496,10 +627,10 @@ class AppTracker(private val ctx: Context) {
 
     /** Root or Shizuku: removes the app without a system prompt (Orion asks first). */
     suspend fun uninstallSilent(pkg: String) = withContext(Dispatchers.IO) {
-        if (!pkg.matches(Regex("[A-Za-z0-9_.]+"))) throw NativeError("Invalid package name")
+        if (!pkg.matches(Regex("[A-Za-z0-9_.]+"))) throw NativeError(ctx.getString(R.string.apptracker_invalid_package_name))
         requireShizuku()
         val p = sh("pm uninstall $pkg"); val out = p.inputStream.bufferedReader().readText(); val code = p.waitFor()
-        if (code != 0 || "Success" !in out) throw NativeError("Uninstall failed: ${out.trim()} ${p.err()}".trim())
+        if (code != 0 || "Success" !in out) throw NativeError(ctx.getString(R.string.apptracker_uninstall_failed, "${out.trim()} ${p.err()}".trim()))
     }
     /** Turns on the launcher alias for icon [id] (see APP_ICONS) before turning the others off, so the app never drops off the launcher. */
     fun setLauncherIcon(id: String) {

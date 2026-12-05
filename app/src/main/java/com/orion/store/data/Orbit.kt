@@ -4,6 +4,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
@@ -15,8 +17,14 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import okhttp3.Cookie
+import okhttp3.CookieJar
+import okhttp3.HttpUrl
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.URI
+import java.net.URLEncoder
 
 /** An app the user keeps in Orbit: tracked straight from its source (a repo, F-Droid, IzzyOnDroid, a web page or an APK link),
  *  installed and updated like any catalog app, on this phone only until they share it with the Orion library. */
@@ -30,6 +38,10 @@ import java.net.URI
     val includePre: Boolean = false,
     /** Obtainium's versionExtractionRegEx: the version is read from the release tag with it (first group, or the whole match). */
     val versionRegex: String = "",
+    /** Obtainium's filterReleaseTitlesByRegEx: only releases whose titles match. */
+    val releaseFilter: String = "",
+    /** Obtainium's verifyLatestTag: strictly follow the release carrying GitHub's Latest badge. */
+    val verifyLatestTag: Boolean = false,
     val screenshots: List<String> = emptyList(),
     val category: String = "Utility",
     /** Labels the user adds, the same idea as Obtainium's categories. */
@@ -38,7 +50,15 @@ import java.net.URI
     /** Newest first, every channel: the version picker can install any of them, not just the latest. */
     val versions: List<VersionOption> = emptyList(),
     val paused: Boolean = false,
+    /** Follow new versions, but never offer Install or Update. Obtainium's trackOnly. */
+    val trackOnly: Boolean = false,
+    /** Days to wait before a release is offered. -1 uses the global Orbit wait. */
+    val minAgeDays: Int = -1,
     val published: Boolean = false,
+    /** Times the release files were downloaded, summed from the host when it reports a count. */
+    val downloads: Long = 0,
+    /** Asset type to track from upstream releases: "apk" (default) or "zip" (e.g. Magisk modules). */
+    val assetMode: String = "apk",
 )
 
 /** Tokens Orbit sends to GitHub, GitLab and Codeberg. GitHub is the token already saved in the app. */
@@ -50,7 +70,7 @@ enum class OrbitSource(val label: String) {
     GITHUB("GitHub"), GITLAB("GitLab"), CODEBERG("Codeberg"), FORGEJO("Forgejo"), FDROID("F-Droid"), IZZY("IzzyOnDroid"),
     UPTODOWN("Uptodown"), APKMIRROR("APKMirror"), APKPURE("APKPure"), APTOIDE("Aptoide"), SOURCEFORGE("SourceForge"),
     ITCH("itch.io"), FARSROID("Farsroid"), LITEAPKS("LiteAPKs"), APK4FREE("APK4Free"), COOLAPK("CoolApk"), SOURCEHUT("SourceHut"),
-    JENKINS("Jenkins"), TELEGRAM("Telegram"), DISCORD("Discord"), APK("APK link"), WEB("Web page")
+    JENKINS("Jenkins"), TELEGRAM("Telegram"), DISCORD("Discord"), APPGALLERY("AppGallery"), APK("APK link"), WEB("Web page")
 }
 
 /** A ready-made config from the Obtainium apps directory. */
@@ -63,6 +83,7 @@ object Orbit {
     private val IZZY = Regex("""apt\.izzysoft\.de/fdroid/index/apk/([A-Za-z0-9._]+)""")
     private val ANY_PKG = Regex("""/packages/([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)/?""")
     private val PKG = Regex("""\.(?:apks|xapk|apkm|apk)$""")
+    private val ZIP = Regex("""\.zip$""", RegexOption.IGNORE_CASE)
     private val JOB = Regex("""https?://[^/\s]+(?:/[^/\s]+)*/job/[^/\s]+""", RegexOption.IGNORE_CASE)
 
     fun sourceOf(url: String): OrbitSource {
@@ -83,11 +104,13 @@ object Orbit {
             host == "sr.ht" || host.endsWith(".sr.ht") -> OrbitSource.SOURCEHUT
             host == "telegram.org" || host == "www.telegram.org" || host == "t.me" || host == "telegram.me" -> OrbitSource.TELEGRAM
             host == "discord.com" || host == "www.discord.com" || host == "discordapp.com" || host.endsWith("discordapp.com") || host.endsWith("discordapp.net") -> OrbitSource.DISCORD
+            appGalleryId(url) != null -> OrbitSource.APPGALLERY
             JOB.containsMatchIn(url) -> OrbitSource.JENKINS
             PKG.containsMatchIn(u.substringBefore('?').substringBefore('#')) -> OrbitSource.APK
             host.endsWith("github.com") && repoPath(url) != null -> OrbitSource.GITHUB
             "gitlab" in host && repoPath(url) != null -> OrbitSource.GITLAB
             host == "codeberg.org" && repoPath(url) != null -> OrbitSource.CODEBERG
+            ("forgejo" in host || "gitea" in host || host.startsWith("git.")) && repoPath(url) != null -> OrbitSource.FORGEJO
             ANY_PKG.containsMatchIn(u) -> OrbitSource.FDROID
             else -> OrbitSource.WEB
         }
@@ -96,18 +119,74 @@ object Orbit {
     private fun repoPath(url: String) = parseRepoSource(url)
 
     /** Stable id for a source, so adding the same link twice finds the existing entry. */
-    fun idFor(url: String): String = PREFIX + url.trim().lowercase().removePrefix("https://").removePrefix("http://").removePrefix("www.").trimEnd('/').removeSuffix(".git")
-        .replace(Regex("[^a-z0-9._/-]"), "").take(120)
+    private val GALLERY_ID = Regex("""(?:(?:app|appdl)/|\b)(C\d{6,14})\b""", RegexOption.IGNORE_CASE)
 
-    private fun bearer(token: String) = if (token.isNotEmpty()) mapOf("Authorization" to "Bearer $token") else emptyMap()
-    private fun codebergAuth(token: String) = if (token.isNotEmpty()) mapOf("Authorization" to "token $token") else emptyMap()
-    private fun gitlabAuth(token: String) = if (token.isNotEmpty()) mapOf("PRIVATE-TOKEN" to token) else emptyMap()
+    /** Huawei's public app id, from either the store page or the direct download link. */
+    fun appGalleryId(url: String): String? {
+        val target = if (url.trim().startsWith("http", true)) url.trim() else "https://${url.trim()}"
+        val host = runCatching { URI(target).host.orEmpty().lowercase() }.getOrDefault("")
+        if (host != "appgallery.huawei.com" && host != "appgallery.cloud.huawei.com" && !host.endsWith(".cloud.huawei.com") && host != "appgallery.huawei.com.cloud") return null
+        return GALLERY_ID.find(url)?.groupValues?.filter { it.isNotEmpty() }?.lastOrNull()?.uppercase()
+    }
+
+    /** The store page opens the AppGallery app. */
+    fun appGalleryDownload(url: String) = appGalleryId(url)?.let { "https://appgallery.huawei.com/app/$it" }
+
+    fun idFor(url: String): String {
+        appGalleryId(url)?.let { return PREFIX + "appgallery/" + it.lowercase() }
+        return PREFIX + url.trim().lowercase().removePrefix("https://").removePrefix("http://").removePrefix("www.").trimEnd('/').removeSuffix(".git")
+            .replace(Regex("[^a-z0-9._/-]"), "").take(120)
+    }
+
+    private fun bearer(token: String) = token.trim().takeIf { it.isNotEmpty() }?.let { mapOf("Authorization" to "Bearer $it") }.orEmpty()
+    private fun codebergAuth(token: String) = token.trim().takeIf { it.isNotEmpty() }?.let { mapOf("Authorization" to "token $it") }.orEmpty()
+    private fun gitlabAuth(token: String) = token.trim().takeIf { it.isNotEmpty() }?.let { mapOf("PRIVATE-TOKEN" to it) }.orEmpty()
+
+    private suspend inline fun <T> withPublicFallback(auth: Map<String, String>, block: (Map<String, String>) -> T): T =
+        try { block(auth) } catch (e: HttpError) {
+            if (e.code == 401 && auth.isNotEmpty()) block(emptyMap()) else throw e
+        }
 
     // region releases, per source
+    suspend fun fetchRawReleases(o: OrbitApp, tokens: HostTokens): List<CatalogProcessor.Release> = releases(o, tokens)
+
+    private fun releases(o: OrbitApp): Boolean = o.assetMode == "zip" || ".zip" in o.apkFilter.lowercase()
+
     private suspend fun releases(o: OrbitApp, tokens: HostTokens): List<CatalogProcessor.Release> = when (sourceOf(o.url)) {
-        OrbitSource.GITHUB -> repoPath(o.url)!!.let { gitReleases(json.parseToJsonElement(Net.text("https://api.github.com/repos/${it.repoPath}/releases?per_page=30", bearer(tokens.github)))) }
-        OrbitSource.CODEBERG, OrbitSource.FORGEJO -> repoPath(o.url)!!.let { gitReleases(json.parseToJsonElement(Net.text("https://codeberg.org/api/v1/repos/${it.repoPath}/releases?limit=30", codebergAuth(tokens.codeberg)))) }
-        OrbitSource.GITLAB -> repoPath(o.url)!!.let { r -> gitlab(json.parseToJsonElement(GitlabPace.text("https://${r.domain}/api/v4/projects/${enc(r.repoPath)}/releases?per_page=10", gitlabAuth(tokens.gitlab)))) }
+        OrbitSource.GITHUB -> repoPath(o.url)!!.let { p ->
+            val auth = bearer(tokens.github)
+            val allowZip = releases(o)
+            try {
+                withPublicFallback(auth) { h ->
+                    val list = gitReleases(json.parseToJsonElement(Net.text("https://api.github.com/repos/${p.repoPath}/releases?per_page=30", h, noStore = true)), allowZip, o.trackOnly)
+                    // Only ask /releases/latest when multiple stable candidates or verifyLatestTag need disambiguation, saving ~50% API quota
+                    val stableCount = list.count { !it.prerelease }
+                    if (stableCount <= 1 && list.isNotEmpty() && !o.verifyLatestTag) list
+                    else {
+                        val latestObj = runCatching { json.parseToJsonElement(Net.text("https://api.github.com/repos/${p.repoPath}/releases/latest", h, noStore = true)) as? JsonObject }.getOrNull()
+                        val latest = latestObj?.str("tag_name").orEmpty()
+                        if (latest.isEmpty()) list else {
+                            val marked = list.map { it.pastLatest(latest) }
+                            if (marked.any { it.tag == latest }) marked
+                            else marked + gitReleases(JsonArray(listOf(latestObj!!)), allowZip, o.trackOnly)
+                        }
+                    }
+                }
+            } catch (e: HttpError) {
+                if (e.code != 403 && e.code != 429) throw e
+                githubWebReleases(p.repoPath, allowZip, o.trackOnly).ifEmpty { throw e }
+            }
+        }
+        OrbitSource.CODEBERG, OrbitSource.FORGEJO -> repoPath(o.url)!!.let { p ->
+            withPublicFallback(codebergAuth(tokens.codeberg)) { h ->
+                gitReleases(json.parseToJsonElement(Net.text("https://${p.domain}/api/v1/repos/${p.repoPath}/releases?limit=30", h, noStore = true)), releases(o), o.trackOnly)
+            }
+        }
+        OrbitSource.GITLAB -> repoPath(o.url)!!.let { r ->
+            withPublicFallback(gitlabAuth(tokens.gitlab)) { h ->
+                gitlab(json.parseToJsonElement(GitlabPace.text("https://${r.domain}/api/v4/projects/${enc(r.repoPath)}/releases?per_page=10", h)), releases(o), o.trackOnly)
+            }
+        }
         OrbitSource.FDROID -> {
             val official = FDROID.find(o.url)
             if (official != null) fdroid("https://f-droid.org", official.groupValues[1])
@@ -125,6 +204,7 @@ object Orbit {
         OrbitSource.JENKINS -> jenkins(o.url)
         OrbitSource.TELEGRAM -> telegram(o.url)
         OrbitSource.DISCORD -> discord(o.url)
+        OrbitSource.APPGALLERY -> appGallery(o.url)
         OrbitSource.APK -> listOf(direct(o.url))
         OrbitSource.WEB -> page(o.url)
     }
@@ -132,14 +212,14 @@ object Orbit {
     private fun JsonObject.str(k: String) = (get(k) as? JsonPrimitive)?.contentOrNull.orEmpty()
 
     /** GitLab keeps release files as links, often pointing at the package registry or job artifacts. */
-    private fun gitlab(root: JsonElement) = (root as? JsonArray).orEmpty().mapNotNull { r ->
+    private fun gitlab(root: JsonElement, allowZip: Boolean = false, allowEmptyAssets: Boolean = false) = (root as? JsonArray).orEmpty().mapNotNull { r ->
         val o = r as? JsonObject ?: return@mapNotNull null
         val links = ((o["assets"] as? JsonObject)?.get("links") as? JsonArray).orEmpty().mapNotNull { l ->
             val lo = l as? JsonObject ?: return@mapNotNull null
             val u = lo.str("direct_asset_url").ifEmpty { lo.str("url") }
-            Triple(lo.str("name"), u, null as Long?).takeIf { pkgFile(it.first) || pkgFile(u) }
+            Triple(lo.str("name"), u, null as Long?).takeIf { assetFile(it.first, allowZip) || assetFile(u, allowZip) }
         }.ifEmpty { bodyFiles(o.str("description")) }
-        if (links.isEmpty()) null else CatalogProcessor.Release(o.str("tag_name"), o.str("name"), (o["upcoming_release"] as? JsonPrimitive)?.booleanOrNull == true, o.str("released_at"), links)
+        if (links.isEmpty() && !allowEmptyAssets) null else CatalogProcessor.Release(o.str("tag_name"), o.str("name"), (o["upcoming_release"] as? JsonPrimitive)?.booleanOrNull == true, o.str("released_at"), links, notes = o.str("description").ifBlank { null })
     }
 
     /** F-Droid style repos (F-Droid, IzzyOnDroid): every published build, newest first, straight from the repo's package API.
@@ -186,15 +266,76 @@ object Orbit {
         Triple(u.substringBefore('?').substringAfterLast('/'), u, null as Long?)
     }.toList()
 
+    /** A release newer than GitHub's Latest tag is not Stable. Nightly and Beta builds published ahead of that tag were wearing the Stable badge. */
+    private fun CatalogProcessor.Release.pastLatest(latest: String): CatalogProcessor.Release {
+        if (tag == latest) return this
+        val file = assets.firstOrNull()?.first.orEmpty()
+        if (CatalogProcessor.detectStream(file, tag, prerelease, name) != "Stable") return this
+        val newer = compareVersions(CatalogProcessor.extractVersion(tag) ?: tag, CatalogProcessor.extractVersion(latest) ?: latest) > 0
+        return if (newer) CatalogProcessor.Release(tag, name, true, date, assets, downloads, "Nightly") else this
+    }
+
+    /** Extracts cleaned release notes from a GitHub Atom release entry (`<content>` or `<summary>`). */
+    internal fun parseAtomEntryNotes(entryXml: String): String? {
+        val raw = Regex("""<(?:content|summary)\b[^>]*>([\s\S]*?)</(?:content|summary)>""", RegexOption.IGNORE_CASE)
+            .find(entryXml)?.groupValues?.get(1) ?: return null
+        val unwrapped = raw.trim().removePrefix("<![CDATA[").removeSuffix("]]>")
+        val html = decodeHtmlEntities(unwrapped)
+        return cleanNotes(html).takeIf { it.isNotEmpty() }
+    }
+
+    /** Direct GitHub Atom + expanded_assets scraper used when unauthenticated API quota (403/429) is hit, keeping Orbit direct without batch mirrors. */
+    private suspend fun githubWebReleases(repoPath: String, allowZip: Boolean, allowEmptyAssets: Boolean = false): List<CatalogProcessor.Release> = withContext(Dispatchers.IO) {
+        val atom = runCatching { Net.text("https://github.com/$repoPath/releases.atom", noStore = true, c = Net.browser) }.getOrNull().orEmpty()
+        if (atom.isBlank()) return@withContext emptyList()
+        val entryRegex = Regex("""<entry>([\s\S]*?)</entry>""")
+        val tagHrefRegex = Regex("""/releases/tag/([^"'\s<]+)""")
+        val titleRegex = Regex("""<title[^>]*>([\s\S]*?)</title>""")
+        val updatedRegex = Regex("""<updated[^>]*>([^<]+)</updated>""")
+        val entries = entryRegex.findAll(atom).take(8).toList()
+        if (entries.isEmpty()) return@withContext emptyList()
+        coroutineScope {
+            entries.map { m ->
+                async {
+                    val block = m.groupValues[1]
+                    val rawTag = tagHrefRegex.find(block)?.groupValues?.get(1) ?: return@async null
+                    val tag = runCatching { java.net.URLDecoder.decode(rawTag, "UTF-8") }.getOrDefault(rawTag)
+                    val title = decodeHtmlEntities(titleRegex.find(block)?.groupValues?.get(1)?.trim().orEmpty()).ifEmpty { tag }
+                    val updated = updatedRegex.find(block)?.groupValues?.get(1)?.trim().orEmpty()
+                    val atomNotes = parseAtomEntryNotes(block)
+                    val expUrl = "https://github.com/$repoPath/releases/expanded_assets/${enc(tag).replace("%2F", "/")}"
+                    val html = runCatching { Net.text(expUrl, noStore = true, c = Net.browser) }.getOrNull().orEmpty()
+                    if (html.isBlank()) return@async null
+                    val assets = Regex("""<a[^>]+href="(/[^"]+/releases/download/[^"]+)"[\s\S]{0,900}?</li>""", RegexOption.IGNORE_CASE).findAll(html)
+                        .mapNotNull { am ->
+                            val href = am.groupValues[1]
+                            val rowHtml = am.value
+                            val fileName = runCatching { java.net.URLDecoder.decode(href.substringAfterLast('/'), "UTF-8") }.getOrDefault(href.substringAfterLast('/'))
+                            if (!assetFile(fileName, allowZip) && !assetFile(href, allowZip)) return@mapNotNull null
+                            val bytes = humanBytes(rowHtml.substringAfter("</a>", rowHtml))
+                            Triple(fileName, "https://github.com$href", bytes)
+                        }.distinctBy { it.second }.toList()
+                    if (assets.isEmpty() && (!allowEmptyAssets || tag.isBlank())) null
+                    else CatalogProcessor.Release(tag, title, "pre-release" in html.lowercase() || "prerelease" in tag.lowercase(), updated, assets, notes = atomNotes)
+                }
+            }.awaitAll().filterNotNull()
+        }
+    }
+
     /** GitHub and Codeberg releases. An APK linked from the release note counts when nothing was uploaded as an asset. */
-    private fun gitReleases(root: JsonElement): List<CatalogProcessor.Release> {
-        val arr = root as? JsonArray ?: return CatalogProcessor.releasesFrom(root)
+    private fun gitReleases(root: JsonElement, allowZip: Boolean = false, allowEmptyAssets: Boolean = false): List<CatalogProcessor.Release> {
+        val arr = root as? JsonArray ?: return CatalogProcessor.releasesFrom(root, allowZip)
         return arr.mapNotNull { el ->
             val o = el as? JsonObject ?: return@mapNotNull null
-            val have = CatalogProcessor.releasesFrom(JsonArray(listOf(o)))
+            val have = CatalogProcessor.releasesFrom(JsonArray(listOf(o)), allowZip)
             if (have.isNotEmpty()) have.first()
-            else bodyFiles(o.str("body")).takeIf { it.isNotEmpty() }?.let { files ->
-                CatalogProcessor.Release(o.str("tag_name"), o.str("name"), (o["prerelease"] as? JsonPrimitive)?.booleanOrNull == true, o.str("published_at").ifEmpty { o.str("created_at") }, files)
+            else {
+                val files = bodyFiles(o.str("body"))
+                val tag = o.str("tag_name")
+                val draft = (o["draft"] as? JsonPrimitive)?.booleanOrNull == true
+                if (files.isNotEmpty() || (allowEmptyAssets && !draft && tag.isNotBlank())) {
+                    CatalogProcessor.Release(tag, o.str("name"), (o["prerelease"] as? JsonPrimitive)?.booleanOrNull == true, o.str("published_at").ifEmpty { o.str("created_at") }, files, notes = o.str("body").ifBlank { null })
+                } else null
             }
         }
     }
@@ -411,10 +552,13 @@ object Orbit {
         return if (host == "discord.com" || host == "www.discord.com") apkmirror("https://www.apkmirror.com/apk/discord-inc/discord-chat-for-gamers/") else emptyList()
     }
 
-    private fun pkgFile(name: String): Boolean {
+    private fun pkgFile(name: String): Boolean = assetFile(name, allowZip = false)
+
+    private fun assetFile(name: String, allowZip: Boolean = false): Boolean {
         var path = name.substringBefore('?').substringBefore('#').lowercase().trimEnd('/')
         if (path.endsWith("/download")) path = path.removeSuffix("/download")
-        return PKG.containsMatchIn(path.substringAfterLast('/'))
+        val file = path.substringAfterLast('/')
+        return PKG.containsMatchIn(file) || (allowZip && ZIP.containsMatchIn(file))
     }
 
     // region Uptodown and APKMirror
@@ -561,8 +705,10 @@ object Orbit {
         val host = runCatching { URI(url).host.orEmpty().lowercase() }.getOrDefault("")
         val file = path.substringAfterLast('/')
         return when {
+            host == "magisk-modules-alt-repo.github.io" -> if (Net.alive(url, timeoutMs = 3500)) url else MagiskRepo.fallbackZipUrl(url)
             host.endsWith("uptodown.com") && !pkgFile(file) && "/download/" in path -> uptodownReal(url)
             host.endsWith("itch.io") && "/file/" in path && !pkgFile(file) -> itchReal(url)
+            appGalleryId(url) != null -> withContext(Dispatchers.IO) { runCatching { appGalleryApp(appGalleryId(url)!!)?.url }.getOrNull() } ?: url
             host.endsWith("apkmirror.com") && !pkgFile(file) -> apkmirrorReal(url)
             host.endsWith("telegram.org") && "/dl/" in path -> runCatching { Net.open(url).url }.getOrNull()?.takeIf { pkgFile(it) } ?: url
             else -> url
@@ -571,64 +717,184 @@ object Orbit {
     // endregion
     // endregion
 
-    /** Releases into versions: APK assets that pass the filter, pre-releases only when asked, version read from the tag. */
-    fun versionsOf(o: OrbitApp, rel: List<CatalogProcessor.Release>): List<VersionOption> {
+    /** A Nightly, daily or snapshot build stays visible even when pre-releases are off. It is a channel, not a generic preview. */
+    private fun channelBuild(r: CatalogProcessor.Release): Boolean {
+        val t = "${r.tag} ${r.name} ${r.assets.joinToString(" ") { it.first }}".lowercase()
+        return listOf("nightly", "daily", "snapshot").any { it in t }
+    }
+
+    /** Releases into versions: APK assets that pass the filter, pre-releases when asked on the entry or globally, version read from the tag. */
+    fun versionsOf(o: OrbitApp, rel: List<CatalogProcessor.Release>, globalIncludePre: Boolean = false): List<VersionOption> {
+        val allowPre = o.includePre || globalIncludePre
         val filter = o.apkFilter.takeIf { it.isNotBlank() }?.let { runCatching { Regex(it, RegexOption.IGNORE_CASE) }.getOrNull() }
         val vre = o.versionRegex.takeIf { it.isNotBlank() }?.let { runCatching { Regex(it) }.getOrNull() }
-        return rel.filter { o.includePre || !it.prerelease }.mapNotNull { r ->
-            val apks = r.assets.filter { (n, u) -> pkgFile(n) || pkgFile(u) }
+        val rFilter = o.releaseFilter.takeIf { it.isNotBlank() }?.let { runCatching { Regex(it, RegexOption.IGNORE_CASE) }.getOrNull() }
+        return CatalogProcessor.filterByPackage(rel, o.packageName).filter { r ->
+            if (rFilter != null && !rFilter.containsMatchIn(r.name) && !rFilter.containsMatchIn(r.tag)) return@filter false
+            if (o.verifyLatestTag && !allowPre) {
+                val stream = r.channel ?: CatalogProcessor.detectStream(r.assets.firstOrNull()?.first.orEmpty(), r.tag, r.prerelease, r.name)
+                if (stream != "Stable" || r.prerelease) return@filter false
+            }
+            allowPre || !r.prerelease || channelBuild(r)
+        }.mapNotNull { r ->
+            val allowZip = releases(o)
+            val apks = r.assets.filter { (n, u) -> assetFile(n, allowZip) || assetFile(u, allowZip) }
                 .filter { (n, _) -> filter == null || filter.containsMatchIn(n) }
-            if (apks.isEmpty()) return@mapNotNull null
+            if (apks.isEmpty() && !o.trackOnly) return@mapNotNull null
             val fromTag = vre?.find(r.tag)?.let { m -> m.groupValues.getOrNull(1)?.ifEmpty { null } ?: m.value }
-            val ver = fromTag ?: CatalogProcessor.extractVersion(r.tag) ?: r.tag.removePrefix("v").ifBlank { null } ?: CatalogProcessor.extractVersion(apks[0].first) ?: r.date.substringBefore('T')
-            val variants = apks.map { (n, u, s) -> AppVariant(CatalogProcessor.determineArch(n), u, s) }.distinctBy { it.url }
-            VersionOption(CatalogProcessor.detectStream(apks[0].first, r.tag, r.prerelease), ver, r.date.substringBefore('T'), variants, r.tag)
+            val ver = fromTag ?: CatalogProcessor.extractVersion(r.tag) ?: r.tag.removePrefix("v").ifBlank { null } ?: apks.firstOrNull()?.first?.let(CatalogProcessor::extractVersion) ?: r.date.substringBefore('T')
+            val variants = apks.map { (n, u, s) -> AppVariant(CatalogProcessor.determineArch(n), u, s, n) }.distinctBy { it.url }
+            VersionOption(
+                r.channel ?: CatalogProcessor.detectStream(apks.firstOrNull()?.first.orEmpty(), r.tag, r.prerelease, r.name),
+                ver,
+                r.date.substringBefore('T'),
+                variants,
+                r.tag,
+                notes = r.notes?.let(::cleanNotes)?.take(2000).orEmpty(),
+            )
         }.take(15)
     }
 
-    /** Checks the source again. Errors are kept on the entry, so the Orbit list can say why an app stopped updating. */
-    suspend fun refresh(o: OrbitApp, tokens: HostTokens, now: Long): OrbitApp = runCatching { versionsOf(o, releases(o, tokens)) }.fold(
-        { v -> o.copy(versions = v.ifEmpty { o.versions }, checkedAt = now, error = if (v.isEmpty()) "No APK matched in the latest releases" else null) },
-        { e -> o.copy(checkedAt = now, error = (e as? HttpError)?.let {
-            when {
-                it.code == 429 && sourceOf(o.url) == OrbitSource.GITLAB -> "GitLab is limiting this network. Wait a few minutes, then check again."
-                it.code == 403 || it.code == 429 -> "Rate limited by the host, try later"
-                else -> "The source answered ${it.code}"
-            }
-        } ?: "Couldn't reach the source") })
+    /** Applies [rel] against the entry's current filters; [keepEmptyFallback] preserves previously cached versions during background refreshes. */
+    fun applyReleases(o: OrbitApp, rel: List<CatalogProcessor.Release>, now: Long, keepEmptyFallback: Boolean = false, globalIncludePre: Boolean = false): OrbitApp {
+        val v = versionsOf(o, rel, globalIncludePre)
+        val count = rel.sumOf { it.downloads }
+        return o.copy(
+            versions = if (keepEmptyFallback) v.ifEmpty { o.versions } else v,
+            downloads = if (count > 0) count else o.downloads,
+            checkedAt = now,
+            error = if (v.isEmpty()) (if (releases(o)) "No ZIP matched in the latest releases" else "No APK matched in the latest releases") else null
+        )
+    }
 
-    suspend fun refreshAll(list: List<OrbitApp>, tokens: HostTokens, now: Long): List<OrbitApp> = coroutineScope {
-        list.chunked(4).flatMap { batch -> batch.map { o -> async { if (o.paused) o else refresh(o, tokens, now) } }.awaitAll() }
+    private val metaEnrichedIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** Checks the source again. Errors are kept on the entry, so the Orbit list can say why an app stopped updating. */
+    suspend fun refresh(o: OrbitApp, tokens: HostTokens, now: Long, globalIncludePre: Boolean = false, enrichMeta: Boolean = true): OrbitApp {
+        val base = if (enrichMeta && (o.icon.isBlank() || o.about.isBlank() || o.author.isBlank()) && metaEnrichedIds.add(o.id)) enrichMetadata(o, tokens) else o
+        return runCatching {
+            releases(base, tokens)
+        }.fold(
+            { rel -> applyReleases(base, rel, now, keepEmptyFallback = true, globalIncludePre = globalIncludePre) },
+            { e -> base.copy(checkedAt = now, error = (e as? HttpError)?.let {
+                when {
+                    it.code == 429 && sourceOf(base.url) == OrbitSource.GITLAB -> "GitLab is limiting this network. Wait a few minutes, then check again."
+                    it.code == 403 || it.code == 429 -> "Rate limited by the host, try later"
+                    else -> "The source answered ${it.code}"
+                }
+            } ?: "Couldn't reach the source") })
+    }
+
+    suspend fun refreshAll(list: List<OrbitApp>, tokens: HostTokens, now: Long, globalIncludePre: Boolean = false): List<OrbitApp> = coroutineScope {
+        val gate = Semaphore(6)
+        list.map { o -> async { if (o.paused) o else gate.withPermit { refresh(o, tokens, now, globalIncludePre) } } }.awaitAll()
     }
 
     private val META = { html: String, prop: String ->
-        Regex("""<meta[^>]+(?:property|name)\s*=\s*["']$prop["'][^>]*content\s*=\s*["']([^"']*)["']""", RegexOption.IGNORE_CASE).find(html)?.groupValues?.get(1)
+        val raw = Regex("""<meta[^>]+(?:property|name)\s*=\s*["']$prop["'][^>]*content\s*=\s*["']([^"']*)["']""", RegexOption.IGNORE_CASE).find(html)?.groupValues?.get(1)
             ?: Regex("""<meta[^>]+content\s*=\s*["']([^"']*)["'][^>]*(?:property|name)\s*=\s*["']$prop["']""", RegexOption.IGNORE_CASE).find(html)?.groupValues?.get(1)
+        raw?.let(::decodeHtmlEntities)
     }
 
-    /** ReVanced and Metrolist are not kept in Orbit. The text is what the user sees. */
+    private fun decodeHtmlEntities(s: String): String {
+        val base = s.replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'")
+            .replace("&#x27;", "'").replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">")
+        return Regex("""&#(x?)([0-9a-fA-F]+);""").replace(base) { m ->
+            val cp = m.groupValues[2].toIntOrNull(if (m.groupValues[1].isNotEmpty()) 16 else 10)
+            if (cp != null && cp in 32..0x10FFFF) String(Character.toChars(cp)) else m.value
+        }
+    }
+
+    /** Strips GitHub's boilerplate "Contribute to owner/repo development..." footer from HTML og:description fallbacks. */
+    internal fun cleanRepoMetaDescription(raw: String, repoPath: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        val noBoilerplate = trimmed
+            .replace(Regex("""\s*[-–.]?\s*Contribute to\s+${Regex.escape(repoPath)}\s+development by creating an account on GitHub\.?\s*$""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\s*[-–]\s*${Regex.escape(repoPath)}\s*$""", RegexOption.IGNORE_CASE), "")
+            .trim()
+        return if (noBoilerplate.equals(repoPath, ignoreCase = true) || noBoilerplate.startsWith("GitHub - ", ignoreCase = true)) "" else noBoilerplate
+    }
+
+    /** ReVanced and Metrolist are not kept in Orbit. The text is what the user sees.
+     *  The package name alone is not enough: MicroG RE is a Morphe project and its package contains "revanced". */
     fun refused(url: String, name: String = "", pkg: String = "", author: String = ""): String? {
-        val hay = listOf(url, name, pkg, author).joinToString(" ").lowercase()
+        val urlL = url.lowercase(); val nameL = name.lowercase().trim(); val authorL = author.lowercase().trim(); val pkgL = pkg.lowercase().trim()
+        val morphe = "morpheapp/" in urlL || "morphe" in authorL || pkgL == "app.revanced.android.gms" || pkgL == "com.mgoogle.android.gms"
+        val revanced = !morphe && (Regex("""github\.com/revanced(/|$)""").containsMatchIn(urlL) || nameL == "revanced" || nameL.startsWith("revanced ") || authorL == "revanced" || authorL.startsWith("revanced "))
+        val metrolist = "metrolist" in "$urlL $nameL $authorL"
         return when {
-            "revanced" in hay -> "Orbit can't maintain ReVanced apps. Follow Morphe instead."
-            "metrolist" in hay -> "Orbit can't maintain Metrolist. Follow ArchiveTune or BiTChord instead."
+            revanced -> "Orbit can't maintain ReVanced apps. Follow Morphe instead."
+            metrolist -> "Orbit can't maintain Metrolist. Follow ArchiveTune or BiTChord instead."
             else -> null
         }
     }
 
-    /** A new entry for a link: what the source says about the app (name, author, icon, about, screenshots, package) plus its releases. */
-    suspend fun probe(url: String, tokens: HostTokens, now: Long, base: OrbitApp? = null): OrbitApp {
-        val clean = url.trim()
-        var o = base ?: OrbitApp(idFor(clean), clean, addedAt = now)
+    /** Fills missing icon, description, author, packageName, and screenshots for a newly added or migrated Orbit entry (#268). */
+    suspend fun enrichMetadata(base: OrbitApp, tokens: HostTokens): OrbitApp {
+        var o = base
+        val clean = o.url.trim()
+        val missing = o.icon.isBlank() || o.about.isBlank() || o.author.isBlank() || o.name.isBlank() || o.packageName.isNullOrBlank()
+        if (!missing) return o
         when (val src = sourceOf(clean)) {
-            OrbitSource.GITHUB, OrbitSource.GITLAB, OrbitSource.CODEBERG, OrbitSource.FORGEJO -> runCatching { detectRepo(repoPath(clean)!!, tokens) }.getOrNull()?.let { d ->
-                o = o.copy(name = o.name.ifBlank { d.name.orEmpty() }, author = o.author.ifBlank { d.author.orEmpty() }, about = o.about.ifBlank { d.description.orEmpty() },
-                    icon = o.icon.ifBlank { d.icon.orEmpty() }, packageName = o.packageName ?: d.packageName, screenshots = o.screenshots.ifEmpty { d.shots })
-                if (src == OrbitSource.GITHUB && o.icon.isBlank()) o = o.copy(icon = "https://github.com/${repoPath(clean)!!.owner}.png")
+            OrbitSource.GITHUB, OrbitSource.GITLAB, OrbitSource.CODEBERG, OrbitSource.FORGEJO -> {
+                val r = repoPath(clean)
+                if (r != null) {
+                    runCatching { detectRepo(r, tokens) }.getOrNull()?.let { d ->
+                        o = o.copy(
+                            name = o.name.ifBlank { d.name.orEmpty() },
+                            author = o.author.ifBlank { d.author.orEmpty() },
+                            about = o.about.ifBlank { d.description.orEmpty() },
+                            icon = o.icon.ifBlank { d.icon.orEmpty() },
+                            packageName = o.packageName ?: d.packageName,
+                            screenshots = o.screenshots.ifEmpty { d.shots },
+                        )
+                    }
+                    // When the host API is rate-limited (e.g. batch Obtainium/ObtainX import), probe raw files + public HTML without burning API quota
+                    if (src == OrbitSource.GITHUB && o.icon.isBlank()) {
+                        val rawIcon = ICON_PATHS.take(6).firstNotNullOfOrNull { p ->
+                            "https://raw.githubusercontent.com/${r.owner}/${r.repo}/HEAD/$p".takeIf { Net.alive(it, 4000) }
+                        }
+                        if (rawIcon != null) o = o.copy(icon = rawIcon)
+                    }
+                    if (o.about.isBlank() || o.name.isBlank() || (src != OrbitSource.GITHUB && o.icon.isBlank())) {
+                        runCatching { Net.open(clean.substringBefore('#')) }.getOrNull()
+                            ?.takeIf { it.code in 200..399 && it.body.isNotEmpty() }?.body?.let { html ->
+                                val ogDesc = (META(html, "og:description") ?: META(html, "description")).orEmpty()
+                                    .let { cleanRepoMetaDescription(it, r.repoPath) }
+                                val ogIcon = if (src != OrbitSource.GITHUB) META(html, "og:image").orEmpty() else ""
+                                o = o.copy(
+                                    name = o.name.ifBlank { humanizeRepoName(r.repo) },
+                                    about = o.about.ifBlank { ogDesc },
+                                    icon = o.icon.ifBlank { ogIcon },
+                                )
+                            }
+                    }
+                    o = o.copy(
+                        name = o.name.ifBlank { humanizeRepoName(r.repo) },
+                        author = o.author.ifBlank { r.owner },
+                    )
+                    if (src == OrbitSource.GITHUB && o.icon.isBlank()) {
+                        o = o.copy(icon = "https://github.com/${r.owner}.png")
+                    }
+                }
             }
-            else -> runCatching { Net.text(clean.substringBefore('#'), c = Net.browser) }.getOrNull()?.takeIf { src != OrbitSource.APK }?.let { html ->
+            OrbitSource.APPGALLERY -> appGalleryId(clean)?.let { id ->
+                runCatching { appGalleryApp(id) }.getOrNull()?.let { d ->
+                    o = o.copy(
+                        name = o.name.ifBlank { d.name },
+                        author = o.author.ifBlank { d.developer },
+                        about = o.about.ifBlank { d.description },
+                        icon = o.icon.ifBlank { d.icon },
+                        packageName = o.packageName ?: d.packageName.takeIf { it.isNotBlank() },
+                        screenshots = o.screenshots.ifEmpty { d.screenshots }
+                    )
+                }
+            }
+            OrbitSource.APK -> {}
+            else -> runCatching { Net.open(clean.substringBefore('#')) }.getOrNull()?.takeIf { it.code in 200..399 && it.body.isNotEmpty() }?.body?.let { html ->
                 val pkg = FDROID.find(clean)?.groupValues?.get(1) ?: IZZY.find(clean)?.groupValues?.get(1) ?: if (src == OrbitSource.UPTODOWN) uptodownPackage(html) else null
-                val title = META(html, "og:title") ?: Regex("""<title[^>]*>([^<]+)</title>""", RegexOption.IGNORE_CASE).find(html)?.groupValues?.get(1)
+                val title = META(html, "og:title") ?: Regex("""<title[^>]*>([^<]+)</title>""", RegexOption.IGNORE_CASE).find(html)?.groupValues?.get(1)?.let(::decodeHtmlEntities)
                 val shots = Regex("""<img[^>]+src\s*=\s*["']([^"']*(?:phoneScreenshots|screenshot)[^"']*)["']""", RegexOption.IGNORE_CASE).findAll(html)
                     .map { runCatching { URI(clean).resolve(it.groupValues[1]).toString() }.getOrDefault(it.groupValues[1]) }.distinct().take(8).toList()
                 val fdroidIcon = pkg?.let { if (src == OrbitSource.IZZY) "https://apt.izzysoft.de/fdroid/repo/$it/en-US/icon.png" else if (src == OrbitSource.FDROID) "https://f-droid.org/repo/$it/en-US/icon.png" else null }
@@ -636,8 +902,15 @@ object Orbit {
                     icon = o.icon.ifBlank { fdroidIcon?.takeIf { Net.alive(it, 5000) } ?: META(html, "og:image").orEmpty() }, packageName = o.packageName ?: pkg, screenshots = o.screenshots.ifEmpty { shots })
             }
         }
-        if (o.name.isBlank()) o = o.copy(name = humanizeRepoName(clean.substringBefore('?').trimEnd('/').substringAfterLast('/').removeSuffix(".apk")))
-        return refresh(o, tokens, now)
+        return o
+    }
+
+    /** A new entry for a link: what the source says about the app (name, author, icon, about, screenshots, package) plus its releases. */
+    suspend fun probe(url: String, tokens: HostTokens, now: Long, base: OrbitApp? = null, globalIncludePre: Boolean = false): OrbitApp {
+        val clean = url.trim()
+        var o = enrichMetadata(base ?: OrbitApp(idFor(clean), clean, addedAt = now), tokens)
+        if (o.name.isBlank()) o = o.copy(name = humanizeRepoName(clean.substringBefore('?').trimEnd('/').substringAfterLast('/').replace(Regex("""\.(apk[sm]?|xapk)$""", RegexOption.IGNORE_CASE), "")))
+        return refresh(o, tokens, now, globalIncludePre, enrichMeta = false)
     }
 
     // region Obtainium
@@ -649,9 +922,20 @@ object Orbit {
         fun x(k: String) = (extra?.get(k) as? JsonPrimitive)?.contentOrNull.orEmpty()
         val id = o.str("id")
         val tags = ((o["categories"] as? JsonArray) ?: (extra?.get("categories") as? JsonArray)).orEmpty().mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim() }.filter { it.isNotEmpty() }
+        fun flag(k: String): Boolean {
+            val v = extra?.get(k) ?: o[k]
+            return (v as? JsonPrimitive)?.let { it.booleanOrNull == true || it.contentOrNull == "true" } == true
+        }
+        val age = x("minimumUpdateAgeDays").ifEmpty { o.str("minimumUpdateAgeDays") }.toIntOrNull() ?: -1
+        val relFilter = x("filterReleaseTitlesByRegEx").ifEmpty { x("releaseFilter") }
+        val vLatest = flag("verifyLatestTag") || flag("verifyLatestVersion")
+        val resolvedIcon = listOf(icon, o.str("icon"), o.str("iconUrl"), x("icon"), x("iconUrl")).firstOrNull { it.startsWith("http", ignoreCase = true) }.orEmpty()
+        val resolvedAbout = listOf(about, o.str("about"), o.str("description"), x("about"), x("description")).firstOrNull { it.isNotBlank() }.orEmpty()
         return OrbitApp(idFor(url), url, name = o.str("name").ifBlank { x("appName") }, author = o.str("author").ifBlank { x("appAuthor") },
-            icon = icon, about = about.ifBlank { x("about") }, packageName = id.takeIf { '.' in it && ' ' !in it },
-            apkFilter = x("apkFilterRegEx"), includePre = x("includePrereleases") == "true", versionRegex = x("versionExtractionRegEx"), tags = tags, addedAt = now)
+            icon = resolvedIcon, about = resolvedAbout, packageName = id.takeIf { '.' in it && ' ' !in it },
+            apkFilter = x("apkFilterRegEx"), includePre = x("includePrereleases") == "true", versionRegex = x("versionExtractionRegEx"),
+            releaseFilter = relFilter, verifyLatestTag = vLatest, tags = tags, addedAt = now,
+            trackOnly = flag("trackOnly"), minAgeDays = age)
     }
 
     /** Whatever the user brings: an Obtainium export file, a JSON list, one app, or obtainium://app/ and directory redirect links. */
@@ -670,7 +954,8 @@ object Orbit {
 
     /** One page of the Obtainium apps directory (apps.obtainium.imranr.dev), searchable. */
     suspend fun directory(query: String, page: Int, now: Long): Pair<List<DirectoryApp>, Boolean> {
-        val r = json.parseToJsonElement(Net.text("https://apps.obtainium.imranr.dev/api/apps?limit=30&page=$page&q=${enc(query.trim())}")) as JsonObject
+        val r = (json.parseToJsonElement(Net.text("https://apps.obtainium.imranr.dev/api/apps?limit=30&page=$page&q=${enc(query.trim())}")) as? JsonObject)
+            ?: return emptyList<DirectoryApp>() to false
         val apps = (r["apps"] as? JsonArray).orEmpty().mapNotNull { e ->
             val a = e as? JsonObject ?: return@mapNotNull null
             val about = ((a["description"] as? JsonObject)?.get("en") as? JsonPrimitive)?.contentOrNull.orEmpty()
@@ -684,14 +969,24 @@ object Orbit {
         return apps to more
     }
 
+    /** The global wait written in an Obtainium export, when that file has one. */
+    fun importMinAge(text: String): Int? {
+        val root = runCatching { json.parseToJsonElement(text.trim()) as? JsonObject }.getOrNull() ?: return null
+        val s = root["settings"] as? JsonObject ?: return null
+        return (s["minimumUpdateAgeDays"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull()
+    }
+
     /** Back out as an Obtainium export, so nothing kept in Orbit is ever locked in. */
-    fun export(list: List<OrbitApp>): String = json.encodeToString(JsonObject.serializer(), buildJsonObject {
+    fun export(list: List<OrbitApp>, minAgeDays: Int = 0): String = json.encodeToString(JsonObject.serializer(), buildJsonObject {
+        put("settings", buildJsonObject { put("minimumUpdateAgeDays", minAgeDays) })
         put("apps", JsonArray(list.map { o ->
             buildJsonObject {
                 put("id", o.packageName ?: o.id.removePrefix(PREFIX)); put("url", o.url); put("author", o.author); put("name", o.name)
                 put("additionalSettings", json.encodeToString(JsonObject.serializer(), buildJsonObject {
                     if (o.apkFilter.isNotBlank()) put("apkFilterRegEx", o.apkFilter); if (o.includePre) put("includePrereleases", true)
                     if (o.versionRegex.isNotBlank()) put("versionExtractionRegEx", o.versionRegex); if (o.about.isNotBlank()) put("about", o.about)
+                    if (o.releaseFilter.isNotBlank()) put("filterReleaseTitlesByRegEx", o.releaseFilter); if (o.verifyLatestTag) put("verifyLatestTag", true)
+                    if (o.trackOnly) put("trackOnly", true); if (o.minAgeDays >= 0) put("minimumUpdateAgeDays", o.minAgeDays)
                 }))
             }
         }))
@@ -699,13 +994,14 @@ object Orbit {
     // endregion
 
     /** Sharing needs a source the catalog's mirror bot can follow, and enough to fill a store page. Empty when ready. */
-    fun publishGaps(o: OrbitApp): List<String> = buildList {
+    fun publishGaps(o: OrbitApp, allowNoShots: Boolean = false): List<String> = buildList {
         val src = sourceOf(o.url)
         if (src !in setOf(OrbitSource.GITHUB, OrbitSource.GITLAB, OrbitSource.CODEBERG)) add("a GitHub, GitLab or Codeberg source")
         if (o.packageName.isNullOrBlank()) add("its package name (install it once)")
         if (o.icon.isBlank()) add("an icon")
+        else if (isLocalMediaUri(o.icon)) add("a public icon URL (local files can't be shared)")
         if (o.about.isBlank()) add("a description")
-        if (o.screenshots.size < 3) add("${3 - o.screenshots.size} more screenshot${if (3 - o.screenshots.size == 1) "" else "s"}")
+        if (!allowNoShots && o.screenshots.size < 3) add("${3 - o.screenshots.size} more screenshot${if (3 - o.screenshots.size == 1) "" else "s"}")
     }
 
     /** The catalog entry an Orbit app becomes when shared: the same JSON the submission form makes. */
@@ -713,26 +1009,313 @@ object Orbit {
         val r = repoPath(o.url); val src = sourceOf(o.url)
         // The catalog filters assets by a plain keyword, so only a filter that is plain text carries over
         val kw = o.apkFilter.takeIf { it.isNotBlank() && it.all { c -> c.isLetterOrDigit() || c in "-_." } } ?: "apk"
+        val publicIcon = if (isLocalMediaUri(o.icon)) "" else sanitizeGitHubImageUrl(o.icon)
         return buildJsonObject {
-            put("name", o.name); put("id", slugId(o.name)); put("description", o.about); put("icon", sanitizeGitHubImageUrl(o.icon)); put("repoUrl", o.url)
+            put("name", o.name); put("id", slugId(o.name)); put("description", o.about); put("icon", publicIcon); put("repoUrl", o.url)
             put("githubRepo", if (src == OrbitSource.GITHUB) r?.repoPath.orEmpty() else ""); put("gitlabRepo", if (src == OrbitSource.GITLAB) r?.repoPath.orEmpty() else "")
             put("gitlabDomain", if (src == OrbitSource.GITLAB) r?.domain.orEmpty() else ""); put("codebergRepo", if (src == OrbitSource.CODEBERG) r?.repoPath.orEmpty() else "")
             put("releaseKeyword", kw); put("packageName", o.packageName.orEmpty()); put("category", o.category); put("author", o.author.ifBlank { r?.owner.orEmpty() })
             put("downloadUrl", ""); put("screenshots", JsonArray(o.screenshots.map(::JsonPrimitive))); put("platform", Platform.ANDROID)
         }
     }
+
+    data class AppGalleryDetail(
+        val id: String,
+        val name: String,
+        val developer: String,
+        val version: String,
+        val versionCode: Long,
+        val packageName: String,
+        val size: Long,
+        val url: String,
+        val icon: String,
+        val description: String,
+        val screenshots: List<String>,
+        val releaseDate: String,
+        val downloads: Int
+    )
+
+    private var gallerySign: String = ""
+    private var galleryHost: String = "store-dre.hispace.dbankcloud.com"
+    private var gallerySignExpiry: Long = 0L
+    private val galleryDevId: String by lazy {
+        val chars = "0123456789abcdef"
+        (1..64).map { chars.random() }.joinToString("")
+    }
+
+    private val DR2_ZONES = setOf(
+        "AE", "AF", "AG", "AI", "AM", "AO", "AQ", "AR", "AS", "AW", "AZ", "BB", "BD", "BF", "BH", "BI", "BJ", "BL", "BM", "BN", "BO", "BR", "BS", "BT", "BV", "BW", "BY", "BZ", "CC", "CD", "CF", "CG", "CI", "CK", "CL", "CM", "CO", "CR", "CU", "CV", "CX", "DJ", "DM", "DO", "DZ", "EC", "EG", "EH", "ER", "ET", "FJ", "FK", "FM", "GA", "GD", "GE", "GF", "GH", "GM", "GN", "GP", "GQ", "GS", "GT", "GU", "GW", "GY", "HK", "HM", "HN", "HT", "ID", "IN", "IO", "IQ", "JM", "JO", "JP", "KE", "KG", "KH", "KI", "KM", "KN", "KP", "KR", "KW", "KY", "KZ", "LA", "LB", "LC", "LK", "LR", "LS", "LY", "MA", "MG", "MH", "ML", "MM", "MN", "MO", "MP", "MQ", "MR", "MS", "MU", "MV", "MW", "MX", "MY", "MZ", "NA", "NC", "NE", "NF", "NG", "NI", "NP", "NR", "NU", "OM", "PA", "PE", "PF", "PG", "PH", "PK", "PN", "PR", "PS", "PW", "PY", "QA", "RE", "RW", "SA", "SB", "SC", "SD", "SG", "SH", "SL", "SN", "SO", "SR", "SS", "ST", "SV", "SY", "SZ", "TC", "TD", "TF", "TG", "TH", "TJ", "TK", "TL", "TM", "TN", "TO", "TT", "TV", "TW", "TZ", "UG", "UY", "UZ", "VE", "VG", "VI", "VN", "VU", "WF", "WS", "YE", "YT", "ZA", "ZM", "ZW"
+    )
+
+    private fun postHiSpace(host: String, params: Map<String, String>): JsonObject? {
+        val bodyStr = params.entries.sortedBy { it.key }.joinToString("&") { (k, v) ->
+            "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}"
+        }
+        val req = Request.Builder()
+            .url("https://$host/hwmarket/api/clientApi")
+            .header("User-Agent", "HiSpace##16.5.1.301##google##Pixel 8 Pro")
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .post(bodyStr.toRequestBody("application/x-www-form-urlencoded".toMediaType()))
+            .build()
+        return runCatching {
+            Net.client.newCall(req).execute().use { resp ->
+                val raw = resp.body.string()
+                json.parseToJsonElement(raw) as? JsonObject
+            }
+        }.getOrNull()
+    }
+
+    private fun ensureGallerySession(): Pair<String, String>? {
+        val now = System.currentTimeMillis()
+        if (gallerySign.isNotEmpty() && now < gallerySignExpiry) {
+            return galleryHost to gallerySign
+        }
+        val common = mapOf(
+            "ver" to "1.1",
+            "locale" to "en_US",
+            "serviceType" to "0",
+            "ts" to now.toString(),
+            "net" to "1",
+            "brand" to "google",
+            "manufacturer" to "Google",
+            "subBrand" to "0",
+            "deviceId" to galleryDevId,
+            "deviceIdType" to "9",
+            "packageName" to "com.huawei.appmarket"
+        )
+        val frontParams = common + mapOf(
+            "method" to "client.front2",
+            "version" to "16.5.1",
+            "versionCode" to "160501301",
+            "zone" to "1",
+            "phoneType" to "Pixel 8 Pro",
+            "firmwareVersion" to "16",
+            "isFirstLaunch" to "1",
+            "oobe" to "0",
+            "needServiceZone" to "1"
+        )
+        val initial = postHiSpace("store-dre.hispace.dbankcloud.com", frontParams)
+            ?: postHiSpace("store-dra.hispace.dbankcloud.com", frontParams)
+            ?: return null
+        val zone = initial.str("serviceZone")
+        var sign = initial.str("sign")
+        val host = when {
+            zone == "CN" -> "store-drcn.hispace.dbankcloud.com"
+            zone == "RU" -> "store-drru.hispace.dbankcloud.ru"
+            zone in DR2_ZONES -> "store-dra.hispace.dbankcloud.com"
+            else -> "store-dre.hispace.dbankcloud.com"
+        }
+        if (host != "store-dre.hispace.dbankcloud.com" || sign.isEmpty()) {
+            val regionalParams = frontParams + mapOf("needServiceZone" to "0", "ts" to System.currentTimeMillis().toString())
+            val regional = postHiSpace(host, regionalParams)
+            sign = regional?.str("sign")?.takeIf { it.isNotEmpty() } ?: sign
+        }
+        if (sign.isEmpty()) return null
+        galleryHost = host
+        gallerySign = sign
+        gallerySignExpiry = now + 4 * 3600_000L
+        return host to sign
+    }
+
+    suspend fun appGalleryApp(id: String): AppGalleryDetail? = withContext(Dispatchers.IO) {
+        val (host, sign) = ensureGallerySession() ?: return@withContext null
+        val params = mapOf(
+            "ver" to "1.1",
+            "locale" to "en_US",
+            "serviceType" to "0",
+            "ts" to System.currentTimeMillis().toString(),
+            "net" to "1",
+            "brand" to "google",
+            "manufacturer" to "Google",
+            "subBrand" to "0",
+            "deviceId" to galleryDevId,
+            "deviceIdType" to "9",
+            "packageName" to "com.huawei.appmarket",
+            "method" to "client.appDetailById",
+            "sign" to sign,
+            "id" to id
+        )
+        val res = postHiSpace(host, params) ?: run {
+            gallerySign = ""
+            return@withContext null
+        }
+        val list = (res["detailInfo"] as? JsonArray).orEmpty()
+        val info = list.firstOrNull() as? JsonObject ?: return@withContext null
+
+        val name = info.str("name")
+        if (name.isBlank()) return@withContext null
+        val developer = info.str("developer")
+        val version = info.str("versionName")
+        val versionCode = (info["versionCode"] as? JsonPrimitive)?.longOrNull ?: 0L
+        val packageName = info.str("package")
+        val size = (info["size"] as? JsonPrimitive)?.longOrNull ?: (info["fullSize"] as? JsonPrimitive)?.longOrNull ?: 0L
+        val url = info.str("url")
+        val icon = info.str("icoUri")
+        val desc = info.str("description").ifBlank { info.str("briefDescription") }
+        val shots = (info["images"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+        val releaseDate = info.str("releaseDate")
+        val downloads = (info["download"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull() ?: 0
+
+        AppGalleryDetail(
+            id = id,
+            name = name,
+            developer = developer,
+            version = version,
+            versionCode = versionCode,
+            packageName = packageName,
+            size = size,
+            url = url,
+            icon = icon,
+            description = desc,
+            screenshots = shots,
+            releaseDate = releaseDate,
+            downloads = downloads
+        )
+    }
+
+    /** AppGallery app releases via Huawei's HiSpace client API. */
+    private suspend fun appGallery(url: String): List<CatalogProcessor.Release> = withContext(Dispatchers.IO) {
+        val id = appGalleryId(url) ?: return@withContext emptyList()
+        val d = runCatching { appGalleryApp(id) }.getOrNull() ?: return@withContext emptyList()
+        if (d.url.isBlank()) return@withContext emptyList()
+        val fileName = "${if (d.packageName.isNotBlank()) d.packageName else id}.${d.version}.apk"
+        listOf(
+            CatalogProcessor.Release(
+                tag = d.version,
+                name = d.name,
+                prerelease = false,
+                date = d.releaseDate,
+                assets = listOf(Triple(fileName, d.url, d.size.takeIf { it > 0 })),
+                downloads = d.downloads.toLong()
+            )
+        )
+    }
+
+    private val GH_RELEASE = Regex("""https://(?:www\.)?github\.com/([^/]+)/([^/]+)/releases/download/([^/]+)/([^?#]+)""", RegexOption.IGNORE_CASE)
+
+    /** Private GitHub release files answer 404 on the public link. The same file is fetched from the API when a token is saved. */
+    suspend fun privateDownloadUrl(url: String, tokens: HostTokens): String {
+        if (tokens.github.isEmpty()) return url
+        val m = GH_RELEASE.find(url) ?: return url
+        val code = runCatching {
+            withContext(Dispatchers.IO) {
+                Net.client.newBuilder().followRedirects(false).build().newCall(
+                    Request.Builder().url(url).header("Range", "bytes=0-0").header("User-Agent", "Mozilla/5.0 (Linux; Android 13) Chrome/110.0.0.0").build()
+                ).execute().use { it.code }
+            }
+        }.getOrDefault(0)
+        if (code !in setOf(401, 403, 404)) return url
+        val repo = "${m.groupValues[1]}/${m.groupValues[2]}"
+        val tag = runCatching { java.net.URLDecoder.decode(m.groupValues[3].replace("+", "%2B"), "UTF-8") }.getOrDefault(m.groupValues[3])
+        val name = runCatching { java.net.URLDecoder.decode(m.groupValues[4].replace("+", "%2B"), "UTF-8") }.getOrDefault(m.groupValues[4])
+        val body = runCatching { Net.text("https://api.github.com/repos/$repo/releases/tags/${enc(tag).replace("%2F", "/")}", mapOf("Authorization" to "Bearer ${tokens.github}", "Accept" to "application/vnd.github+json")) }.getOrNull() ?: return url
+        return runCatching { githubAssetApiUrl(json.parseToJsonElement(body), name) }.getOrNull() ?: url
+    }
+
+    /** The same app already living in the Orion library: same package, or the same repository. */
+    fun sameCatalog(o: OrbitApp, a: AppItem): Boolean {
+        if (owns(a.id)) return false
+        val pkg = o.packageName?.trim()?.lowercase()
+        if (!pkg.isNullOrEmpty() && a.packageName?.trim()?.equals(pkg, true) == true) return true
+        val repo = o.url.trim().trimEnd('/').lowercase()
+        if (a.repoUrl?.trim()?.trimEnd('/')?.equals(repo, true) == true) return true
+        val path = parseRepoSource(o.url)?.repoPath?.lowercase() ?: return false
+        return listOf(a.githubRepo, a.gitlabRepo, a.codebergRepo).any { it?.trim()?.trimEnd('/')?.lowercase() == path }
+    }
+
+    /** Pre-computes library twins for all Orbit entries in O(N + M) using indexed lookups, avoiding O(N * M) per-card scans. */
+    fun findTwins(orbit: List<OrbitApp>, apps: List<AppItem>): Map<String, AppItem> {
+        if (apps.isEmpty() || orbit.isEmpty()) return emptyMap()
+        val byPkg = HashMap<String, AppItem>(apps.size)
+        val byRepo = HashMap<String, AppItem>(apps.size)
+        val byPath = HashMap<String, AppItem>(apps.size)
+        for (a in apps) {
+            if (owns(a.id)) continue
+            a.packageName?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }?.let { byPkg.putIfAbsent(it, a) }
+            a.repoUrl?.trim()?.trimEnd('/')?.lowercase()?.takeIf { it.isNotEmpty() }?.let { byRepo.putIfAbsent(it, a) }
+            a.githubRepo?.trim()?.trimEnd('/')?.lowercase()?.takeIf { it.isNotEmpty() }?.let { byPath.putIfAbsent(it, a) }
+            a.gitlabRepo?.trim()?.trimEnd('/')?.lowercase()?.takeIf { it.isNotEmpty() }?.let { byPath.putIfAbsent(it, a) }
+            a.codebergRepo?.trim()?.trimEnd('/')?.lowercase()?.takeIf { it.isNotEmpty() }?.let { byPath.putIfAbsent(it, a) }
+        }
+        val result = HashMap<String, AppItem>(orbit.size)
+        for (o in orbit) {
+            val pkg = o.packageName?.trim()?.lowercase()
+            val repo = o.url.trim().trimEnd('/').lowercase()
+            val path = parseRepoSource(o.url)?.repoPath?.lowercase()
+            val match = (if (!pkg.isNullOrEmpty()) byPkg[pkg] else null)
+                ?: byRepo[repo]
+                ?: (if (path != null) byPath[path] else null)
+            if (match != null) result[o.id] = match
+        }
+        return result
+    }
+
+    /** Finds an existing Orbit entry matching a Store catalog [app] by twin rules or resolved source id. */
+    fun findForCatalog(orbit: List<OrbitApp>, app: AppItem): OrbitApp? {
+        val id = catalogSourceUrl(app)?.let(::idFor)
+        return orbit.firstOrNull { (id != null && it.id == id) || sameCatalog(it, app) }
+    }
+
+    /** Converts a Store catalog [app] into an [OrbitApp] pre-seeded with catalog metadata and known releases. */
+    fun fromCatalogApp(app: AppItem, now: Long): OrbitApp? {
+        val url = catalogSourceUrl(app) ?: return null
+        return OrbitApp(
+            id = idFor(url),
+            url = url,
+            name = app.name,
+            author = app.author,
+            icon = app.icon,
+            about = app.description,
+            packageName = app.packageName,
+            apkFilter = app.releaseKeyword.orEmpty(),
+            screenshots = app.screenshots,
+            category = app.category.ifBlank { "Utility" },
+            tags = app.tags.filter { it.isNotBlank() && it != ORBIT_TAG && it != TRACK_ONLY_TAG },
+            addedAt = now,
+            checkedAt = if (app.availableVersions.isNotEmpty()) now else 0L,
+            versions = app.availableVersions,
+            downloads = app.downloadCount ?: 0L,
+        )
+    }
 }
 
+/** Whole days since a release date of the form yyyy-MM-dd. Null when the source gave no date. */
+fun VersionOption.ageDays(now: Long): Int? {
+    val d = date.take(10)
+    if (d.length < 10 || d[4] != '-') return null
+    val published = runCatching { java.time.LocalDate.parse(d) }.getOrNull() ?: return null
+    val today = java.time.Instant.ofEpochMilli(now).atZone(java.time.ZoneOffset.UTC).toLocalDate()
+    return java.time.temporal.ChronoUnit.DAYS.between(published, today).toInt()
+}
+
+/** Releases old enough to offer. A missing date is offered, because there is nothing to wait on. */
+fun OrbitApp.offered(minDays: Int, now: Long = System.currentTimeMillis()): List<VersionOption> {
+    if (minDays <= 0) return versions
+    return versions.filter { v -> val age = v.ageDays(now); age == null || age >= minDays }
+}
+
+fun Settings.daysFor(o: OrbitApp) = if (o.minAgeDays >= 0) o.minAgeDays else orbitMinAgeDays
+
 /** The catalog-shaped item every Orion screen understands: detail page, versions, downloads, installs, updates, inspector. */
-fun OrbitApp.toItem(): AppItem {
+fun OrbitApp.toItem(minDays: Int = 0, stream: String = "Stable", now: Long = System.currentTimeMillis(), allowPre: Boolean = includePre): AppItem {
     val r = parseRepoSource(url); val src = Orbit.sourceOf(url)
-    val def = versions.firstOrNull { it.type == "Stable" } ?: versions.firstOrNull()
+    val pool = offered(minDays, now)
+    val shown = if (allowPre) pool else pool.filter { it.type == "Stable" || isDedicatedChannelOption(it) }.ifEmpty { pool }
+    val def = when {
+        !allowPre -> shown.firstOrNull { it.type == "Stable" } ?: shown.firstOrNull { it.type == stream } ?: shown.firstOrNull()
+        stream != "Stable" -> shown.firstOrNull { it.type == stream } ?: newestVersionOption(shown) ?: shown.firstOrNull()
+        else -> newestVersionOption(shown) ?: shown.firstOrNull()
+    }
     val v0 = def?.variants?.firstOrNull()
     return AppItem(id = id, name = name.ifBlank { "Untitled app" }, description = about, icon = icon, version = def?.version ?: "Latest", latestVersion = def?.version ?: "Latest",
-        downloadUrl = v0?.url ?: "#", variants = def?.variants.orEmpty(), availableVersions = versions, repoUrl = url,
+        downloadUrl = v0?.url ?: "#", variants = def?.variants.orEmpty(), availableVersions = shown, repoUrl = url,
         githubRepo = r?.repoPath?.takeIf { src == OrbitSource.GITHUB }, gitlabRepo = r?.repoPath?.takeIf { src == OrbitSource.GITLAB }, gitlabDomain = r?.domain?.takeIf { src == OrbitSource.GITLAB },
-        codebergRepo = r?.repoPath?.takeIf { src == OrbitSource.CODEBERG }, packageName = packageName, category = category, tags = listOf(ORBIT_TAG), platform = Platform.ANDROID,
-        size = v0?.size?.let(CatalogProcessor::formatSize) ?: "Varies", author = author.ifBlank { src.label }, screenshots = screenshots)
+        codebergRepo = r?.repoPath?.takeIf { src == OrbitSource.CODEBERG }, packageName = packageName, category = category,
+        tags = if (trackOnly) listOf(ORBIT_TAG, TRACK_ONLY_TAG) else listOf(ORBIT_TAG), platform = Platform.ANDROID,
+        size = v0?.size?.let(CatalogProcessor::formatSize) ?: "Varies", author = author.ifBlank { src.label }, screenshots = screenshots,
+        downloadCount = downloads.takeIf { it > 0 })
 }
 
 const val ORBIT_TAG = "Orbit"
+const val TRACK_ONLY_TAG = "Track only"

@@ -13,6 +13,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import com.orion.store.R
 import com.orion.store.data.Net
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -28,7 +29,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import com.orion.store.data.OrbitApp
+import com.orion.store.data.OrbitSource
+import com.orion.store.data.Settings
+import com.orion.store.data.Orbit
 import okhttp3.Call
+import okhttp3.Interceptor
 import okhttp3.Protocol
 import okhttp3.Request
 import java.io.File
@@ -50,7 +56,8 @@ object Downloads {
     private lateinit var app: Context
     private var wake: PowerManager.WakeLock? = null
     private val client by lazy {
-        Net.client.newBuilder().callTimeout(0, TimeUnit.MILLISECONDS).connectTimeout(30, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).build()
+        Net.client.newBuilder().callTimeout(0, TimeUnit.MILLISECONDS).connectTimeout(30, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS)
+            .addNetworkInterceptor(AssetAuthGuard()).build()
     }
     /** HTTP/2 would multiplex the parts onto one connection, which is exactly the cap being dodged. */
     private val h1 by lazy { client.newBuilder().protocols(listOf(Protocol.HTTP_1_1)).build() }
@@ -70,7 +77,7 @@ object Downloads {
         }
     }
 
-    fun dir(): File = app.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)!!.apply { mkdirs() }
+    fun dir(): File = (app.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: File(app.filesDir, "downloads")).apply { mkdirs() }
     fun io(block: () -> Unit) { scope.launch { runCatching(block) } }
 
     fun file(name: String?): File? {
@@ -181,12 +188,15 @@ object Downloads {
     private suspend fun attempt(url: String, name: String): R {
         val temp = File(dir(), "$name.tmp"); val fin = File(dir(), name)
         var existing = if (temp.exists()) temp.length() else 0L
-        // A probe that times out or breaks falls through to the plain stream instead of retrying the split forever
-        if (existing == 0L) runCatching { split(url, name, fin) }.getOrNull()?.let { return it }
+        // A probe that times out or breaks falls through to the plain stream instead of retrying the split forever.
+        // GitHub archive ZIPs do not support byte ranges and regenerate on each request, so skip the split probe.
+        if (existing == 0L && "/archive/" !in url.lowercase()) runCatching { split(url, name, fin) }.getOrNull()?.let { return it }
         val rb = req(url)
         if (existing > 0) rb.header("Range", "bytes=$existing-")
         val call = client.newCall(rb.build()).also { calls[name] = it }
         call.execute().use { r ->
+            if (existing > 0 && r.code == 416) { temp.delete(); return R.RETRY }
+            if (r.code == 408 || r.code == 429 || r.code >= 500) return R.RETRY
             if (r.code >= 400 || r.body.contentType()?.toString()?.contains("text/html") == true) return R.FATAL
             var total = r.body.contentLength(); val resume = r.code == 206
             if (resume) total += existing else existing = 0
@@ -199,7 +209,7 @@ object Downloads {
                         val n = inp.read(buf); if (n < 0) break
                         out.write(buf, 0, n); dl += n
                         val now = System.currentTimeMillis()
-                        if (now - last > 500) { last = now; val p = if (total > 0) (dl * 100 / total).toInt() else (dl % 100).toInt(); set(name) { it.copy(progress = p) } }
+                        if (now - last > 500) { last = now; val p = if (total > 0) (dl * 100 / total).toInt().coerceIn(0, 100) else -1; set(name) { it.copy(progress = p) } }
                     }
                 }
                 out.fd.sync()
@@ -207,6 +217,42 @@ object Downloads {
             if (total > 0 && temp.length() < total) return R.RETRY
             fin.delete(); return if (temp.renameTo(fin)) R.OK else R.RETRY
         }
+    }
+}
+
+/** Tokens that may ride along with a download, and only to the host they belong to. A redirect to another host loses them. */
+object AssetAuth {
+    @Volatile var github = ""
+    @Volatile var gitlab = ""
+    @Volatile var codeberg = ""
+    @Volatile var gitlabHosts: Set<String> = setOf("gitlab.com")
+
+    fun headers(host: String): Map<String, String> {
+        val h = host.lowercase().removePrefix("www.")
+        return when {
+            h == "api.github.com" && github.isNotEmpty() -> mapOf("Authorization" to "Bearer $github", "Accept" to "application/octet-stream")
+            h == "codeberg.org" && codeberg.isNotEmpty() -> mapOf("Authorization" to "token $codeberg")
+            gitlab.isNotEmpty() && (h == "gitlab.com" || h in gitlabHosts) -> mapOf("PRIVATE-TOKEN" to gitlab)
+            else -> emptyMap()
+        }
+    }
+
+    fun arm(s: Settings, orbit: List<OrbitApp>) {
+        github = s.githubToken.trim(); gitlab = s.gitlabToken.trim(); codeberg = s.codebergToken.trim()
+        gitlabHosts = orbit.mapNotNull { o ->
+            if (Orbit.sourceOf(o.url) != OrbitSource.GITLAB) null else runCatching { java.net.URI(o.url).host?.lowercase() }.getOrNull()
+        }.toSet() + "gitlab.com"
+    }
+}
+
+private class AssetAuthGuard : Interceptor {
+    override fun intercept(chain: Interceptor.Chain): okhttp3.Response {
+        val req = chain.request()
+        val extra = AssetAuth.headers(req.url.host)
+        val b = req.newBuilder()
+        if (extra.isEmpty()) b.removeHeader("Authorization").removeHeader("PRIVATE-TOKEN")
+        else extra.forEach { (k, v) -> b.header(k, v) }
+        return chain.proceed(b.build())
     }
 }
 
@@ -223,7 +269,11 @@ class DownloadService : Service() {
             Downloads.state.collect { m ->
                 val active = m.values.filter { it.status == DlStatus.RUNNING }
                 if (active.isEmpty()) { ServiceCompat.stopForeground(this@DownloadService, ServiceCompat.STOP_FOREGROUND_REMOVE); stopSelf() }
-                else runCatching { NotificationManagerCompat.from(this@DownloadService).notify(ID, note(active.size, active.sumOf { it.progress } / active.size)) }
+                else {
+                    val sized = active.filter { it.progress > 0 }
+                    val avg = if (sized.isEmpty()) 0 else sized.sumOf { it.progress } / sized.size
+                    runCatching { NotificationManagerCompat.from(this@DownloadService).notify(ID, note(active.size, avg)) }
+                }
             }
         }
         return START_NOT_STICKY
@@ -234,8 +284,8 @@ class DownloadService : Service() {
     private fun note(count: Int, avg: Int): Notification {
         val launch = packageManager.getLaunchIntentForPackage(packageName)?.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         return NotificationCompat.Builder(this, CHANNEL).setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle(if (count > 1) "$count downloads in progress" else "Downloading…")
-            .setContentText(if (avg in 1..99) "$avg% · Orion Store will keep going in the background" else "Orion Store will keep going in the background")
+            .setContentTitle(if (count > 1) getString(R.string.dl_downloads_in_progress, count) else getString(R.string.dl_downloading))
+            .setContentText(if (avg in 1..99) getString(R.string.dl_progress_background, avg) else getString(R.string.dl_will_keep_going_background))
             .setOnlyAlertOnce(true).setOngoing(true).setSilent(true).setCategory(NotificationCompat.CATEGORY_PROGRESS).setPriority(NotificationCompat.PRIORITY_LOW)
             .setProgress(100, avg.coerceIn(0, 100), avg <= 0)
             .apply { launch?.let { setContentIntent(PendingIntent.getActivity(this@DownloadService, 0, it, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)) } }
@@ -246,7 +296,7 @@ class DownloadService : Service() {
         const val CHANNEL = "orion_downloads_foreground"
         const val ID = 7301
         fun ensureChannel(ctx: Context) = NotificationManagerCompat.from(ctx).createNotificationChannel(
-            NotificationChannelCompat.Builder(CHANNEL, NotificationManagerCompat.IMPORTANCE_LOW).setName("Download Progress").setShowBadge(false).build())
+            NotificationChannelCompat.Builder(CHANNEL, NotificationManagerCompat.IMPORTANCE_LOW).setName(ctx.getString(R.string.dl_download_progress)).setShowBadge(false).build())
         fun sync(ctx: Context) { runCatching { ContextCompat.startForegroundService(ctx, Intent(ctx, DownloadService::class.java)) } }
     }
 }

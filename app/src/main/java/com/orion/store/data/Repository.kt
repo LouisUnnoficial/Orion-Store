@@ -2,6 +2,7 @@ package com.orion.store.data
 
 import android.content.Context
 import androidx.core.util.AtomicFile
+import com.orion.store.R
 import kotlinx.coroutines.Dispatchers
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.MapSerializer
@@ -9,9 +10,13 @@ import kotlinx.serialization.builtins.serializer
 import java.io.File
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import okhttp3.Cache
 import okhttp3.CacheControl
 import okhttp3.Cookie
@@ -96,7 +101,8 @@ object Net {
     data class Page(val url: String, val code: Int, val type: String, val body: String)
 
     suspend fun text(url: String, headers: Map<String, String> = emptyMap(), noStore: Boolean = false, c: OkHttpClient = client): String = withContext(Dispatchers.IO) {
-        val rb = Request.Builder().url(url); headers.forEach(rb::header); if (noStore) rb.header("Cache-Control", "no-store")
+        val rb = Request.Builder().url(url); headers.forEach(rb::header)
+        if (noStore) rb.cacheControl(CacheControl.FORCE_NETWORK).header("Cache-Control", "no-store")
         c.newCall(rb.build()).execute().use { r -> val b = r.body.string(); if (!r.isSuccessful) throw HttpError(r.code, b); b }
     }
 
@@ -110,9 +116,10 @@ object Net {
         client.newCall(rb.build()).execute().use { it.code to it.body.string() }
     }
 
-    suspend fun alive(url: String, timeoutMs: Long = 5000): Boolean = withContext(Dispatchers.IO) {
+    suspend fun alive(url: String, timeoutMs: Long = 5000, headers: Map<String, String> = emptyMap()): Boolean = withContext(Dispatchers.IO) {
         runCatching {
-            client.newBuilder().callTimeout(timeoutMs, TimeUnit.MILLISECONDS).build().newCall(Request.Builder().url(url).head().build()).execute().use { it.code in 200..399 }
+            val rb = Request.Builder().url(url).head(); headers.forEach(rb::header)
+            client.newBuilder().callTimeout(timeoutMs, TimeUnit.MILLISECONDS).build().newCall(rb.build()).execute().use { it.code in 200..399 }
         }.getOrDefault(false)
     }
 
@@ -163,87 +170,263 @@ class Repository(private val ctx: Context) {
     fun embeddedApps(): JsonElement = json.parseToJsonElement(ctx.assets.open("local_apps.json").bufferedReader().use { it.readText() })
 
     private val cache = AtomicFile(File(ctx.filesDir, "catalog.json"))
-    fun cached(): CatalogCache? = runCatching { json.decodeFromString(CatalogCache.serializer(), cache.readFully().decodeToString()) }.getOrNull()
+    fun cached(): CatalogCache? = runCatching {
+        val decoded = json.decodeFromString(CatalogCache.serializer(), cache.readFully().decodeToString())
+        decoded.copy(apps = decoded.apps.map { a ->
+            if (a.latestVersion.equals("Latest", ignoreCase = true) && a.version.isNotBlank() && !a.version.equals("Latest", ignoreCase = true)) {
+                a.copy(latestVersion = a.version)
+            } else a
+        })
+    }.getOrNull()
     fun saveCache(c: CatalogCache) {
         val out = cache.startWrite()
         runCatching { out.write(json.encodeToString(CatalogCache.serializer(), c).toByteArray()); cache.finishWrite(out) }.onFailure { cache.failWrite(out) }
     }
 
-    private fun bust(url: String, ts: String) = "$url${if ('?' in url) '&' else '?'}t=$ts"
-    private fun host(url: String) = runCatching { URI(url).host }.getOrNull().orEmpty()
+    // region release tier
+    /** Parsed buckets, kept for the session. A bucket holds a few dozen repositories, so a
+     *  second app in the same bucket costs no request. */
+    private val bucketCache = java.util.concurrent.ConcurrentHashMap<String, Map<String, List<CatalogProcessor.Release>>>()
+    private val bucketInFlight = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Deferred<Map<String, List<CatalogProcessor.Release>>>>()
+    @Volatile private var bucketEpoch: Long = 0L
 
-    /** One catalog load. Hosts that could not be reached at all are skipped for the rest of it, so a blocked host costs one timeout, not one per file. */
-    private class Attempt { val dead: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet() }
-
-    private suspend fun first(urls: List<String>, a: Attempt, fetch: suspend (String) -> String): String {
-        var last: Exception = IOException("No reachable host")
-        for (u in urls.distinct()) {
-            val h = host(u); if (h in a.dead) continue
-            try { return fetch(u) } catch (e: HttpError) { last = e } catch (e: Exception) { last = e; a.dead += h }
-        }
-        throw last
+    /** A manual refresh drops both the session buckets and any stale HTTP cache epoch. */
+    fun invalidateBuckets() {
+        bucketCache.clear()
+        bucketEpoch = System.currentTimeMillis()
     }
 
-    /** The mirror is ~30 MB of JSON (under 2 MB gzipped). It streams straight into release lists, so a low-RAM phone never holds the text or a JSON tree;
-     *  revalidates against the HTTP cache; tries every host that serves it; and falls back to the last good copy on disk when none answers. */
-    private suspend fun fetchMirror(url: String, a: Attempt): Map<String, List<CatalogProcessor.Release>>? = withContext(Dispatchers.IO) {
-        fun call(u: String, cc: CacheControl) = Net.catalog.newCall(Request.Builder().url(u).cacheControl(cc).build()).execute().use { r ->
-            if (!r.isSuccessful) throw HttpError(r.code, ""); CatalogProcessor.decodeMirror(r.body.byteStream())
+    /**
+     * One repository's release history from tier 3 of the data plane.
+     * Empty when the repository has no releases, or the tier is unreachable.
+     */
+    suspend fun releasesFor(repo: String): List<CatalogProcessor.Release> {
+        val key = repo.trim().trim('/').lowercase()
+        if (key.isEmpty()) return emptyList()
+        val (h1, h2) = OrionDataPlane.shardOf(key)
+        val url = Defaults.DATA_BASE + "releases/$h1/$h2.json"
+        val epoch = bucketEpoch
+        val cacheKey = "$epoch|$url"
+        bucketCache[cacheKey]?.let { return it[key].orEmpty() }
+        val existing = bucketInFlight[cacheKey]
+        if (existing != null) return runCatching { existing.await()[key].orEmpty() }.getOrDefault(emptyList())
+        return coroutineScope {
+            val created = async(Dispatchers.IO) {
+                val root = fetchBucket(url, epoch) ?: return@async emptyMap()
+                val parsed = (root as? JsonObject)?.keys.orEmpty().associate { k ->
+                    k.lowercase() to CatalogProcessor.releasesFromBucket(k, root)
+                }
+                if (parsed.isNotEmpty() && epoch == bucketEpoch) bucketCache[cacheKey] = parsed
+                parsed
+            }
+            val race = bucketInFlight.putIfAbsent(cacheKey, created)
+            if (race != null) {
+                created.cancel()
+                runCatching { race.await()[key].orEmpty() }.getOrDefault(emptyList())
+            } else {
+                try {
+                    created.await()[key].orEmpty()
+                } finally {
+                    bucketInFlight.remove(cacheKey, created)
+                }
+            }
         }
+    }
+
+    /** Every host that serves raw GitHub, using HTTP cache while fresh and cache-busting after manual refresh. */
+    private suspend fun fetchBucket(url: String, epoch: Long): JsonElement? {
         val hosts = rawMirrors(url)
+        val cc = if (epoch > 0L) CacheControl.Builder().noCache().build() else CacheControl.Builder().build()
         for (u in hosts) {
-            val h = host(u); if (h in a.dead) continue
-            try { return@withContext call(u, CacheControl.Builder().noCache().build()) } catch (_: HttpError) {} catch (_: Exception) { a.dead += h }
+            val target = if (epoch > 0L) bust(u, epoch.toString()) else u
+            val text = runCatching {
+                Net.catalog.newCall(
+                    Request.Builder()
+                        .url(target)
+                        .cacheControl(cc)
+                        .build(),
+                ).execute().use { r -> if (r.isSuccessful) r.body.string() else null }
+            }.getOrNull() ?: continue
+            return runCatching { json.parseToJsonElement(text) }.getOrNull() ?: continue
         }
-        hosts.firstNotNullOfOrNull { u -> runCatching { call(u, CacheControl.FORCE_CACHE) }.getOrNull() }
+        for (u in hosts) {
+            val cached = runCatching {
+                Net.catalog.newCall(
+                    Request.Builder().url(u).cacheControl(CacheControl.FORCE_CACHE).build(),
+                ).execute().use { r -> if (r.isSuccessful) r.body.string() else null }
+            }.getOrNull() ?: continue
+            return runCatching { json.parseToJsonElement(cached) }.getOrNull() ?: continue
+        }
+        return null
     }
+    // endregion
 
-    /** A few KB of raw file from the data branch, revalidated through the HTTP cache: no GitHub API call, so guests keep their 60 an hour. */
-    private suspend fun fetchStars(a: Attempt): Map<String, Int>? = withContext(Dispatchers.IO) {
-        runCatching {
-            first(rawMirrors(Defaults.STARS_JSON), a) { u ->
-                Net.catalog.newCall(Request.Builder().url(u).cacheControl(CacheControl.Builder().noCache().build()).build()).execute().use { r -> if (!r.isSuccessful) throw HttpError(r.code, ""); r.body.string() }
-            }.let { json.decodeFromString(MapSerializer(String.serializer(), Int.serializer()), it) }
-                .mapKeys { it.key.lowercase() }
-        }.getOrNull()
-    }
-
-    private suspend fun fetchSet(config: StoreConfig, appsFallback: String?, ts: String, a: Attempt): Triple<JsonElement, Map<String, List<CatalogProcessor.Release>>?, Map<String, Int>?> = coroutineScope {
-        val appsUrl = config.appsJsonUrl.ifEmpty { appsFallback ?: throw IOException("Dev config is missing appsJsonUrl.") }
-        val mirrorUrl = config.mirrorJsonUrl?.ifEmpty { null } ?: Defaults.MIRROR_JSON
-        val mirror = async { fetchMirror(mirrorUrl, a) }
-        val stars = async { fetchStars(a) }
-        val apps = async { first(rawMirrors(appsUrl) + listOfNotNull(appsFallback), a) { Net.text(bust(it, ts), noStore = true, c = Net.catalog) } }
-        Triple(json.parseToJsonElement(apps.await()), mirror.await(), stars.await())
-    }
-
-    /** Port of App.tsx loadApps network section: dev config → GitHub → jsDelivr → raw.githack → embedded. */
-    suspend fun loadCatalog(s: Settings, manual: Boolean): CatalogLoad {
+    /** GitHub → GitLab → Codeberg → JSDelivr → embedded local_apps.json. */
+    suspend fun loadCatalog(s: Settings, manual: Boolean, withMirror: Boolean = true): CatalogLoad {
         val useDev = s.devConfigEnabled; val remote = useDev || s.useRemoteJson
         val ts = System.currentTimeMillis().toString(); val a = Attempt()
         if (!remote) return if (s.loadLocalData) CatalogLoad(embeddedApps(), null, null, "Disabled") else CatalogLoad(null, null, null, "Disabled & Blocked Local", failed = true)
         var devError: String? = null
         if (useDev) {
             try {
-                val url = s.devConfigUrl.trim().ifEmpty { throw IOException("Enter a developer config URL before reloading.") }
-                val cfgText = try { Net.retry(bust(url, ts), 1, noStore = true) } catch (e: HttpError) { throw IOException("Dev config request failed with ${e.code}") }
+                val url = s.devConfigUrl.trim().ifEmpty { throw IOException(ctx.getString(R.string.repository_enter_a_developer_config_url_before)) }
+                val cfgText = try { Net.retry(bust(url, ts), 1, noStore = true) } catch (e: HttpError) { throw IOException(ctx.getString(R.string.repository_dev_config_request_failed_with, e.code)) }
                 val cfg = CatalogProcessor.parseConfig(cfgText)
-                if (cfg.appsJsonUrl.isEmpty()) throw IOException("Dev config is missing appsJsonUrl.")
-                val (apps, mirror, stars) = try { fetchSet(cfg, null, ts, a) } catch (e: HttpError) { throw IOException("Dev apps request failed with ${e.code}") }
+                if (cfg.appsJsonUrl.isEmpty()) throw IOException(ctx.getString(R.string.repository_dev_config_is_missing_appsjsonurl))
+                val (apps, mirror, stars) = try { fetchSet(cfg, null, null, ts, a, mirrorEnabled = withMirror) } catch (e: HttpError) { throw IOException(ctx.getString(R.string.repository_dev_apps_request_failed_with, e.code)) }
                 return CatalogLoad(apps, mirror, cfg, "Developer Config", stars = stars)
             } catch (e: Exception) { devError = e.message ?: "Failed to load developer config." }
         } else {
-            for (i in Defaults.CONFIG_URLS.indices) {
-                val h = host(Defaults.CONFIG_URLS[i]); if (h in a.dead) continue
-                runCatching {
-                    val cfg = try { CatalogProcessor.parseConfig(Net.retry("${Defaults.CONFIG_URLS[i]}?t=$ts", 1, noStore = true)) } catch (e: IOException) { if (e !is HttpError) a.dead += h; throw e }
-                    val (apps, mirror, stars) = fetchSet(cfg, Defaults.APPS_URLS[i], ts, a)
-                    return CatalogLoad(apps, mirror, cfg, Defaults.MIRROR_LABELS[i], stars = stars)
-                }
+            loadCatalogFromHosts(ts = ts, mirrorEnabled = withMirror)?.let { return it }
+            if (!withMirror) {
+                loadCatalogFromHosts(
+                    appsUrls = Defaults.CONFIG_URLS.map { it.replace("config.json", "apps.json") },
+                    ts = ts,
+                    mirrorEnabled = true,
+                )?.let { return it }
             }
         }
         return if (s.loadLocalData) CatalogLoad(embeddedApps(), null, null, if (useDev) "Developer Config Failed (Local Fallback)" else "Offline (Local)", devError)
         else CatalogLoad(null, null, null, if (useDev) "Developer Config Failed" else "Failed (Offline)", devError, failed = true)
+    }
+
+    companion object {
+        private fun bust(url: String, ts: String) = "$url${if ('?' in url) '&' else '?'}t=$ts"
+        private fun host(url: String) = runCatching { URI(url).host }.getOrNull().orEmpty()
+
+        /** One catalog load. Hosts that could not be reached at all are skipped for the rest of it, so a blocked host costs one timeout, not one per file. */
+        internal class Attempt { val dead: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet() }
+
+        private suspend fun first(urls: List<String>, a: Attempt, fetch: suspend (String) -> String): String {
+            var last: Exception = IOException("No reachable host")
+            for (u in urls.distinct()) {
+                val h = host(u); if (h in a.dead) continue
+                try { return fetch(u) } catch (e: HttpError) { last = e } catch (e: Exception) { last = e; a.dead += h }
+            }
+            throw last
+        }
+
+        /** The mirror is ~30 MB of JSON (under 2 MB gzipped). It streams straight into release lists, so a low-RAM phone never holds the text or a JSON tree;
+         *  revalidates against the HTTP cache; tries every host that serves it; and falls back to the last good copy on disk when none answers. */
+        private suspend fun fetchMirror(url: String, a: Attempt, c: OkHttpClient = Net.catalog): Map<String, List<CatalogProcessor.Release>>? = withContext(Dispatchers.IO) {
+            fun call(u: String, cc: CacheControl) = c.newCall(Request.Builder().url(u).cacheControl(cc).build()).execute().use { r ->
+                if (!r.isSuccessful) throw HttpError(r.code, ""); CatalogProcessor.decodeMirror(r.body.byteStream())
+            }
+            val hosts = rawMirrors(url)
+            for (u in hosts) {
+                val h = host(u); if (h in a.dead) continue
+                try { return@withContext call(u, CacheControl.Builder().noCache().build()) } catch (_: HttpError) {} catch (_: Exception) { a.dead += h }
+            }
+            hosts.firstNotNullOfOrNull { u -> runCatching { call(u, CacheControl.FORCE_CACHE) }.getOrNull() }
+        }
+
+        /** Strict single-host mirror fetch so HTTP errors, timeouts, or invalid JSON advance cleanly to the next mirror host. */
+        private suspend fun fetchMirrorDirect(url: String, a: Attempt, c: OkHttpClient = Net.catalog): Map<String, List<CatalogProcessor.Release>> = withContext(Dispatchers.IO) {
+            val h = host(url)
+            try {
+                c.newCall(Request.Builder().url(url).cacheControl(CacheControl.Builder().noCache().build()).build()).execute().use { r ->
+                    if (!r.isSuccessful) throw HttpError(r.code, "")
+                    CatalogProcessor.decodeMirror(r.body.byteStream())
+                }
+            } catch (e: HttpError) {
+                throw e
+            } catch (e: IOException) {
+                a.dead += h
+                throw e
+            }
+        }
+
+        /** A few KB of raw file from the data branch, revalidated through the HTTP cache: no GitHub API call, so guests keep their 60 an hour. */
+        private suspend fun fetchStars(a: Attempt, c: OkHttpClient = Net.catalog): Map<String, Int>? = withContext(Dispatchers.IO) {
+            runCatching {
+                first(rawMirrors(Defaults.STARS_JSON), a) { u ->
+                    c.newCall(Request.Builder().url(u).cacheControl(CacheControl.Builder().noCache().build()).build()).execute().use { r -> if (!r.isSuccessful) throw HttpError(r.code, ""); r.body.string() }
+                }.let { json.decodeFromString(MapSerializer(String.serializer(), Int.serializer()), it) }
+                    .mapKeys { it.key.lowercase() }
+            }.getOrNull()
+        }
+
+        private suspend fun fetchSet(
+            config: StoreConfig,
+            appsUrlOverride: String?,
+            mirrorUrlOverride: String?,
+            ts: String,
+            a: Attempt,
+            catalogClient: OkHttpClient = Net.catalog,
+            starsEnabled: Boolean = true,
+            mirrorEnabled: Boolean = true,
+        ): Triple<JsonElement, Map<String, List<CatalogProcessor.Release>>?, Map<String, Int>?> = coroutineScope {
+            val strict = appsUrlOverride != null && mirrorUrlOverride != null
+            val appsUrl = appsUrlOverride ?: config.appsJsonUrl.ifEmpty { throw IOException("Dev config is missing appsJsonUrl.") }
+            val mirrorUrl = mirrorUrlOverride ?: config.mirrorJsonUrl?.ifEmpty { null } ?: Defaults.MIRROR_JSON
+            val mirror = async {
+                if (!mirrorEnabled) null
+                else if (strict) fetchMirrorDirect(mirrorUrl, a, catalogClient)
+                else fetchMirror(mirrorUrl, a, catalogClient)
+            }
+            val stars = async { if (starsEnabled) fetchStars(a, catalogClient) else null }
+            val apps = async {
+                if (strict) {
+                    val h = host(appsUrl)
+                    try {
+                        Net.retry(bust(appsUrl, ts), 1, noStore = true, c = catalogClient)
+                    } catch (e: IOException) {
+                        if (e !is HttpError) a.dead += h
+                        throw e
+                    }
+                } else {
+                    first(rawMirrors(appsUrl), a) { Net.text(bust(it, ts), noStore = true, c = catalogClient) }
+                }
+            }
+            val parsedApps = json.parseToJsonElement(apps.await()).also {
+                if (it !is JsonArray) throw IOException("Invalid apps JSON from $appsUrl")
+            }
+            Triple(parsedApps, mirror.await(), stars.await())
+        }
+
+        internal suspend fun loadCatalogFromHosts(
+            configUrls: List<String> = Defaults.CONFIG_URLS,
+            appsUrls: List<String> = Defaults.APPS_URLS,
+            mirrorUrls: List<String> = Defaults.MIRROR_URLS,
+            labels: List<String> = Defaults.MIRROR_LABELS,
+            ts: String = System.currentTimeMillis().toString(),
+            configClient: OkHttpClient = Net.client,
+            catalogClient: OkHttpClient = Net.catalog,
+            starsEnabled: Boolean = true,
+            mirrorEnabled: Boolean = true,
+        ): CatalogLoad? {
+            val a = Attempt()
+            for (i in configUrls.indices) {
+                val cfgUrl = configUrls[i]
+                val appsUrl = appsUrls.getOrNull(i) ?: continue
+                val mirrorUrl = mirrorUrls.getOrNull(i) ?: continue
+                val label = labels.getOrNull(i) ?: "Mirror ${i + 1}"
+                val h = host(cfgUrl)
+                if (h in a.dead) continue
+                try {
+                    val cfg = try {
+                        CatalogProcessor.parseConfig(Net.retry(bust(cfgUrl, ts), 1, noStore = true, c = configClient))
+                    } catch (e: IOException) {
+                        if (e !is HttpError) a.dead += h
+                        throw e
+                    }
+                    val (apps, mirror, stars) = fetchSet(
+                        cfg,
+                        appsUrlOverride = appsUrl,
+                        mirrorUrlOverride = mirrorUrl,
+                        ts = ts,
+                        a = a,
+                        catalogClient = catalogClient,
+                        starsEnabled = starsEnabled,
+                        mirrorEnabled = mirrorEnabled,
+                    )
+                    return CatalogLoad(apps, mirror, cfg, label, stars = stars)
+                } catch (_: Exception) {
+                    currentCoroutineContext().ensureActive()
+                }
+            }
+            return null
+        }
     }
 
 }
@@ -262,14 +445,17 @@ private val NOT_A_FORK = ForkInfo("", "", null)
  *  session, a "not a fork" answer too, so reopening a page costs nothing. Null when it isn't a fork or the host didn't answer. */
 suspend fun fetchForkOf(app: AppItem, githubToken: String): ForkInfo? {
     val r = appRepo(app) ?: return null
+    val dom = r.domain?.ifBlank { null } ?: "codeberg.org"
     val (url, host) = when (r.provider) {
         "github" -> "https://api.github.com/repos/${r.repoPath}" to "https://github.com"
         "gitlab" -> "https://${r.domain}/api/v4/projects/${java.net.URLEncoder.encode(r.repoPath, "UTF-8")}" to "https://${r.domain}"
-        else -> "https://codeberg.org/api/v1/repos/${r.repoPath}" to "https://codeberg.org"
+        else -> "https://$dom/api/v1/repos/${r.repoPath}" to "https://$dom"
     }
     forkCache[url]?.let { return it.takeIf { it !== NOT_A_FORK } }
     val h = if (r.provider == "github" && githubToken.isNotEmpty()) mapOf("Authorization" to "Bearer $githubToken") else emptyMap()
-    val body = runCatching { if (r.provider == "gitlab") GitlabPace.text(url, h) else Net.text(url, h) }.getOrNull() ?: return null
+    val body = runCatching { if (r.provider == "gitlab") GitlabPace.text(url, h) else Net.text(url, h) }
+        .recoverCatching { e -> if (e is HttpError && (e.code == 401 || e.code == 403) && h.isNotEmpty()) Net.text(url) else throw e }
+        .getOrNull() ?: return null
     val o = runCatching { json.parseToJsonElement(body) as kotlinx.serialization.json.JsonObject }.getOrNull() ?: return null
     fun kotlinx.serialization.json.JsonObject.s(k: String) = (get(k) as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content
     fun kotlinx.serialization.json.JsonObject.n(k: String) = (get(k) as? kotlinx.serialization.json.JsonPrimitive)?.content?.toIntOrNull()
@@ -282,11 +468,75 @@ suspend fun fetchForkOf(app: AppItem, githubToken: String): ForkInfo? {
     return info
 }
 
+private fun extractDivByClass(html: String, className: String): String? {
+    val bodyIdx = Regex("""class=["'][^"']*\b${Regex.escape(className)}\b[^"']*["'][^>]*>""", RegexOption.IGNORE_CASE).find(html)
+        ?.let { m -> html.indexOf('>', m.range.first).takeIf { it >= 0 }?.plus(1) } ?: return null
+    val openDiv = Regex("""<div\b[^>]*>""", RegexOption.IGNORE_CASE)
+    val closeDiv = Regex("""</div>""", RegexOption.IGNORE_CASE)
+    var depth = 1
+    var pos = bodyIdx
+    while (pos < html.length && depth > 0) {
+        val nextOpen = openDiv.find(html, pos)
+        val nextClose = closeDiv.find(html, pos) ?: break
+        if (nextOpen != null && nextOpen.range.first < nextClose.range.first) {
+            depth++
+            pos = nextOpen.range.last + 1
+        } else {
+            depth--
+            if (depth == 0) {
+                val inner = html.substring(bodyIdx, nextClose.range.first)
+                return cleanNotes(inner).takeIf { it.isNotEmpty() }
+            }
+            pos = nextClose.range.last + 1
+        }
+    }
+    return null
+}
+
+/** Extracts the release body HTML block from a public GitHub release web page when API calls hit rate limits. */
+internal fun extractGithubWebReleaseNotes(html: String): String? = extractDivByClass(html, "markdown-body")
+
 suspend fun fetchReleaseNotes(app: AppItem, tag: String, githubToken: String): String? {
-    val (url, field) = releaseNotesApi(app, tag) ?: return null
+    val api = releaseNotesApi(app, tag)
+    if (api == null) {
+        val repoUrl = app.repoUrl?.trim()?.substringBefore('#').orEmpty()
+        if (repoUrl.startsWith("http", true) && Orbit.sourceOf(repoUrl) == OrbitSource.FDROID) {
+            notesCache[repoUrl]?.let { return it }
+            val html = runCatching { Net.open(repoUrl) }.getOrNull()?.takeIf { it.code in 200..299 && it.body.isNotEmpty() }?.body
+            val fdNotes = html?.let { extractDivByClass(it, "package-whats-new") }
+            if (fdNotes != null) notesCache[repoUrl] = fdNotes
+            return fdNotes
+        }
+        return null
+    }
+    val (url, field) = api
     notesCache[url]?.let { return it }
+    val r = appRepo(app)
     val h = if ("api.github.com" in url && githubToken.isNotEmpty()) mapOf("Authorization" to "Bearer $githubToken") else emptyMap()
-    val raw = if ("gitlab" in url) runCatching { GitlabPace.text(url, h) }.getOrNull() else runCatching { Net.text(url, h) }.getOrNull()
-    return raw?.let { runCatching { cleanNotes(CatalogProcessor.str((json.parseToJsonElement(it) as kotlinx.serialization.json.JsonObject)[field]).orEmpty()) }.getOrNull() }
-        ?.also { notesCache[url] = it }
+    suspend fun fetchApi(apiUrl: String): String? {
+        val raw = runCatching { if ("gitlab" in apiUrl) GitlabPace.text(apiUrl, h) else Net.text(apiUrl, h) }
+            .recoverCatching { e ->
+                if (e is HttpError && (e.code == 401 || e.code == 403) && h.isNotEmpty()) Net.text(apiUrl) else throw e
+            }.getOrNull() ?: return null
+        return runCatching {
+            cleanNotes(CatalogProcessor.str((json.parseToJsonElement(raw) as kotlinx.serialization.json.JsonObject)[field]).orEmpty())
+        }.getOrNull()
+    }
+    fetchApi(url)?.let { notesCache[url] = it; return it }
+    val altTag = if (tag.startsWith("v", ignoreCase = true)) tag.drop(1) else "v$tag"
+    releaseNotesApi(app, altTag)?.first?.let { altUrl ->
+        fetchApi(altUrl)?.let { notesCache[url] = it; return it }
+    }
+    if (r?.provider == "github") {
+        for (tryTag in listOf(tag, altTag).distinct()) {
+            val webUrl = "https://github.com/${r.repoPath}/releases/tag/${enc(tryTag).replace("%2F", "/")}"
+            val html = runCatching { Net.open(webUrl) }.getOrNull()?.takeIf { it.code in 200..299 && it.body.isNotEmpty() }?.body
+            val parsed = html?.let(::extractGithubWebReleaseNotes)
+            if (parsed != null) {
+                notesCache[url] = parsed
+                return parsed
+            }
+        }
+    }
+    return null
 }
