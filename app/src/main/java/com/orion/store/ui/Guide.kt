@@ -133,6 +133,7 @@ private val CHAPTERS = listOf(
         Feature(Sym.Publish, R.string.guide_share_with_the_orion_library, R.string.guide_share_with_library_desc_30),
         Feature(Sym.Bookmark, R.string.guide_already_in_library, R.string.guide_already_in_library_desc),
         Feature(Sym.NotificationsOff, R.string.guide_pause_updates, R.string.guide_hold_an_orbit_app_on_the),
+        Feature(Sym.Delete, R.string.guide_swipe_to_remove_many, R.string.guide_swipe_an_orbit_app_right_and_it, { navTo(Tab.ORBIT) }),
     )),
     Chapter("install", R.string.guide_installing_your_way, R.string.guide_from_one_tap_installs_to_fully, Sym.InstallMobile, Color(0xFFF97316), MaterialShapes.Gem, listOf(
         Feature(Sym.Android, R.string.guide_choose_your_installer, R.string.guide_use_the_system_installer_pick_one, settings("installer")),
@@ -205,6 +206,7 @@ private val CHAPTERS = listOf(
         Feature(Sym.Category, R.string.guide_collection_badges, R.string.guide_unlock_both_locked_icons_for_icon),
         Feature(Sym.MilitaryTech, R.string.community_badge_archive, R.string.guide_every_badge_you_can_earn_how, { profileClick("badges", 0) }),
         Feature(Sym.QueryStats, R.string.guide_stats, R.string.guide_favorites_downloads_xp_and_rank_counting, { openProfileStats() }),
+        Feature(Sym.AutoAwesome, R.string.wrapped_title, R.string.guide_wrapped_desc, { openWrapped() }),
     )),
     Chapter("play", R.string.guide_play_and_compete, R.string.guide_missions_a_mini_game_and_a, Sym.SportsEsports, Color(0xFF14B8A6), MaterialShapes.SoftBurst, listOf(
         Feature(Sym.Swords, R.string.about_fuel_the_code, R.string.guide_an_optional_quest_across_two_chapters, { open(Overlay.AD_DONATION) }),

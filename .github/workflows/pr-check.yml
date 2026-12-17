@@ -1,0 +1,58 @@
+name: PR Check - Tests and Debug APK
+
+# Lightweight validation for pull requests. The signed release workflow
+# (build-release.yml) still owns hotfix/** pushes and v* tags.
+on:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Run unit tests
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest --no-daemon
+
+      - name: Build debug APK
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug --no-daemon
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: orion-store-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          retention-days: 14
+
+  attribution-check:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Reject AI co-author trailers
+        run: |
+          pattern='co-authored-by:.*(claude|anthropic|copilot|cursor|codex|openai|chatgpt|gemini|devin|aider|codeium|windsurf|tabnine|amazon q|jules|sweep)|generated with (claude code|cursor|codex|copilot)'
+          bad=$(git log --format='%H %B%x00' ${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }} | tr '\0' '\n' | grep -iE "$pattern" || true)
+          if [ -n "$bad" ]; then
+            echo "::error::AI co-author trailer found in a commit message:"
+            echo "$bad"
+            echo "GitHub counts these trailers as repository contributors. Please amend the commit message to remove the trailer and force-push your branch. See CONTRIBUTING.md."
+            exit 1
+          fi
+          echo "No AI co-author trailers found."

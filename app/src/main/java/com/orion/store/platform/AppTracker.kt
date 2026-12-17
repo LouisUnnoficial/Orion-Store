@@ -45,7 +45,14 @@ import kotlin.coroutines.resume
 
 class NativeError(code: String) : Exception(code)
 
-data class PkgInfo(val installed: Boolean, val version: String = "", val versionCode: Long = 0)
+data class PkgInfo(
+    val installed: Boolean,
+    val version: String = "",
+    val versionCode: Long = 0,
+    val lastUpdateTime: Long = 0L,
+    val baseApkSize: Long = 0L,
+    val isSplit: Boolean = false,
+)
 data class Installer(val packageName: String, val label: String, val isSystem: Boolean)
 data class RiskyApp(val name: String, val packageName: String, val isSystem: Boolean, val permissions: List<String>)
 data class SysApp(val packageName: String, val name: String, val isInstalled: Boolean, val isSystem: Boolean)
@@ -80,13 +87,42 @@ class AppTracker(val ctx: Context) {
     private val pm = ctx.packageManager
     private val GRANTED = PackageManager.PERMISSION_GRANTED
 
+    private fun PackageInfo.toPkgInfo(includeSize: Boolean): PkgInfo {
+        val ai = applicationInfo
+        // Deliberately NOT gated on ApplicationInfo.FLAG_INSTALLED: that would make detection stricter, and the bug being
+        // fixed is detection coming up short. A package kept only for another profile (work profile, clone) can therefore
+        // still read as installed; that is the rarer, opposite failure, and the candidate matcher keeps it scoped.
+        val split = !ai?.splitSourceDirs.isNullOrEmpty()
+        val size = if (includeSize && !split && !ai?.sourceDir.isNullOrEmpty()) runCatching { File(ai.sourceDir).length() }.getOrDefault(0L) else 0L
+        return PkgInfo(true, versionName.orEmpty(), PackageInfoCompat.getLongVersionCode(this), lastUpdateTime, size, split)
+    }
+
     fun appInfo(pkg: String): PkgInfo = try {
-        val p = pm.getPackageInfo(pkg, 0); PkgInfo(true, p.versionName.orEmpty(), PackageInfoCompat.getLongVersionCode(p))
+        pm.getPackageInfo(pkg, 0).toPkgInfo(includeSize = true)
     } catch (_: PackageManager.NameNotFoundException) { PkgInfo(false) }
+
+    /** Orion tracks package names lower-cased, but Android compares them case-sensitively (`com.gitlab.mudlej.MjPdfReader`).
+     *  Resolves the name the package manager actually knows for [pkg]; the sweep only runs when the exact name misses. */
+    private fun installedNameOf(pkg: String): String {
+        if (pkg.isEmpty()) return pkg
+        if (runCatching { pm.getPackageInfo(pkg, 0) }.isSuccess) return pkg
+        val canonical = runCatching { pm.getInstalledPackages(0).firstOrNull { it.packageName.equals(pkg, ignoreCase = true) }?.packageName }
+            .getOrNull()
+        return canonical?.takeIf { it.isNotEmpty() } ?: pkg
+    }
+
+    fun freshPkgInfo(pkg: String): PkgInfo = appInfo(installedNameOf(pkg))
+
+    fun singleApkSize(f: File): Long {
+        val lower = f.name.lowercase()
+        val bundle = lower.endsWith(".apks") || lower.endsWith(".xapk") || lower.endsWith(".apkm") || lower.endsWith(".zip")
+        return if (!bundle && f.exists()) f.length() else 0L
+    }
 
     @Suppress("DEPRECATION")
     fun installerOf(pkg: String): String = runCatching {
-        if (Build.VERSION.SDK_INT >= 30) pm.getInstallSourceInfo(pkg).installingPackageName else pm.getInstallerPackageName(pkg)
+        val name = installedNameOf(pkg)
+        if (Build.VERSION.SDK_INT >= 30) pm.getInstallSourceInfo(name).installingPackageName else pm.getInstallerPackageName(name)
     }.getOrNull().orEmpty()
 
     fun labelOf(pkg: String): String = runCatching { pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString() }.getOrDefault(pkg)
@@ -99,9 +135,19 @@ class AppTracker(val ctx: Context) {
         return pkgs.associateWith { all[it] ?: PkgInfo(false) }
     }
 
-    /** Every installed package in one call. Some OEM builds throw on the full list (oversized binder reply): null, so callers fall back to per-package lookups. */
+    /** Every installed package in one call. Some OEM builds throw on the full list (oversized binder reply): null, so callers fall back to per-package lookups.
+     *  Keyed by the package manager's own name *and* by its lower-cased form: Orion compares names normalized, while Android
+     *  keeps the original case (`com.gitlab.mudlej.MjPdfReader`), and a normalized lookup used to miss those packages. */
     fun installedInfos(): Map<String, PkgInfo>? = runCatching {
-        pm.getInstalledPackages(0).associate { it.packageName to PkgInfo(true, it.versionName.orEmpty(), PackageInfoCompat.getLongVersionCode(it)) }
+        val source = pm.getInstalledPackages(0)
+        val map = HashMap<String, PkgInfo>(source.size * 2)
+        source.forEach { pkg ->
+            val info = pkg.toPkgInfo(includeSize = false)
+            map[pkg.packageName] = info
+            val normalized = com.orion.store.data.normalizePackageName(pkg.packageName)
+            if (normalized.isNotEmpty() && normalized != pkg.packageName) map[normalized] = info
+        }
+        map
     }.getOrNull()
 
     fun installedPackages(): List<Pair<String, String>> =
@@ -238,10 +284,20 @@ class AppTracker(val ctx: Context) {
         }.getOrDefault(false)
     }
 
+    fun shizukuInstalled(): Boolean =
+        appInfo("moe.shizuku.privileged.api").installed ||
+            appInfo("moe.shizuku.privileged.api.sui").installed ||
+            runCatching {
+                pm.getInstalledApplications(0).any { it.packageName != ctx.packageName && "shizuku" in it.packageName.lowercase() }
+            }.getOrDefault(false)
+
     suspend fun requestElevated() {
         if (root) return
         try {
-            if (!Shizuku.pingBinder()) throw NativeError(ctx.getString(R.string.apptracker_shizuku_is_not_running_start_shizuku))
+            if (!Shizuku.pingBinder()) {
+                if (!shizukuInstalled()) throw NativeError(ctx.getString(R.string.apptracker_shizuku_not_installed))
+                throw NativeError(ctx.getString(R.string.apptracker_shizuku_is_not_running_start_shizuku))
+            }
             if (Shizuku.checkSelfPermission() == GRANTED) return
             val ok = suspendCancellableCoroutine { c ->
                 val l = object : Shizuku.OnRequestPermissionResultListener {

@@ -6,6 +6,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.PathEffect
 import androidx.activity.compose.BackHandler
 import android.app.Activity
+import android.util.Log
 import android.content.Context
 import android.content.ContextWrapper
 import android.net.ConnectivityManager
@@ -214,17 +215,6 @@ private val MARCH = listOf(
 private val END_CARD = Card(999, R.string.community_sovereign_duty, R.string.community_root_is_safe_and_the_realm, Sym.Star, Indigo)
 private fun storyCard(lvl: Int) = STORY.firstOrNull { it.lvl == lvl } ?: if (lvl <= QUEST_BOSSES.last().lvl) MARCH[lvl % MARCH.size] else END_CARD
 
-/** Ad-quest bosses: the level that beats each one and the badge it drops. Shared by the quest, the About rank card and the badge archive. */
-data class QuestBoss(val lvl: Int, val name: String, val badge: String, val rank: String = badge)
-val QUEST_BOSSES = listOf(
-    QuestBoss(3, "Code Golem", "Backer"), QuestBoss(6, "Bug Swarm Queen", "Supernova"), QuestBoss(12, "Void Dragon", "Void Walker"),
-    QuestBoss(25, "Entropy", "Guardian", "Cosmic Guardian"),
-    QuestBoss(50, "Merge Conflict Hydra", "Merge Tamer"), QuestBoss(100, "Spaghetti Leviathan", "Spaghetti Slayer"), QuestBoss(200, "Null Emperor", "Sudo Sovereign"),
-)
-/** Chapter 1 ends with Entropy; everything after it is Chapter 2. */
-const val CHAPTER_ONE_END = 25
-fun questChapter(ads: Int) = if (ads >= CHAPTER_ONE_END) 2 else 1
-
 /** Progress from the last boss beaten to the next one, for the camp screen and victory cards. */
 @Composable
 private fun NextBoss(ads: Int) {
@@ -428,21 +418,14 @@ fun AdDonationSheet(vm: MainViewModel, onDismiss: () -> Unit) {
 // ---------------- Profile & badges ----------------
 
 private val AVATAR_CHOICES = CHARACTERS
-private val DINO_BADGES = listOf(200L to "Dino Rookie", 600L to "Dino Master", 1500L to "Dino Legend")
 /** Archive sections in display order; quest badges follow the boss order so the grind reads left to right. */
 private val BADGE_GROUPS: List<Pair<Int, List<String>>> = listOf(
     R.string.about_fuel_the_code to QUEST_BOSSES.map { it.badge },
     R.string.community_dino_run to DINO_BADGES.map { it.second },
     R.string.community_pilot_ranks to TIER_BADGES.map { it.second },
     R.string.community_collections to COSMETIC_BADGES.map { it.first },
-    R.string.guide_secrets to listOf("Legend", "Dev Mode"),
+    R.string.guide_secrets to SECRET_BADGES,
 )
-private val PROFILE_BADGES = BADGE_GROUPS.flatMap { it.second }
-
-private fun badgeUnlocked(id: String, s: Settings) = COSMETIC_BADGES.firstOrNull { it.first == id }?.second?.all { it.unlocked(s) }
-    ?: QUEST_BOSSES.firstOrNull { it.badge == id }?.let { s.adWatchCount >= it.lvl } ?: when (id) {
-    "Legend" -> s.isLegend; "Dev Mode" -> s.isDevUnlocked; else -> id in s.unlockedBadges
-}
 
 /** Counted badges report (now, goal); secrets have none. */
 private fun badgeProgress(id: String, s: Settings): Pair<Long, Long>? =
@@ -705,6 +688,36 @@ private fun ProfileView(vm: MainViewModel, s: Settings, d: DataState, openBadges
                         Icon(ic, id, Modifier.size(26.dp), tint = if (id != null) fg else c.copy(.45f))
                     }
                 }
+            }
+        }
+        val latestMonth = remember(s.monthlyWrapped) { s.wrappedMonths().firstOrNull() }
+        val latestStats = latestMonth?.let { s.monthlyWrapped[it] }
+        val (wBg, wFg) = tonal(cs.primary)
+        // Only in the week after a month that had activity, unless the developer override is on.
+        val showWrapped = remember(s.monthlyWrapped, s.wrappedAlwaysVisible) { s.wrappedEntryVisible(System.currentTimeMillis()) }
+        if (showWrapped) Row(
+            Modifier
+                .fillMaxWidth()
+                .springClick(RoundedCornerShape(28.dp)) { vm.openWrapped(latestMonth) }
+                .background(wBg)
+                .padding(18.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            OrionWrappedLogo(48.dp, wFg.copy(.14f), wFg)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(stringResource(R.string.community_wrapped_title), style = ty.titleLargeEmphasized, color = wFg)
+                Text(
+                    if (latestStats != null) stringResource(R.string.community_wrapped_summary, formatWrappedMonth(latestStats.month, "MMM yyyy"), latestStats.xpEarned.toInt(), latestStats.appsDownloaded)
+                    else stringResource(R.string.community_wrapped_empty),
+                    style = ty.bodySmall,
+                    color = wFg.copy(.82f),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            FilledTonalIconButton({ vm.openWrapped(latestMonth) }, shapes = IconButtonDefaults.shapes()) {
+                Icon(Sym.ArrowForward, stringResource(R.string.community_open_wrapped))
             }
         }
     }
@@ -1040,7 +1053,11 @@ fun SubmissionSheet(vm: MainViewModel, onDismiss: () -> Unit) = OrionSheet(onDis
     val id = slugId(f.name).let { if (it in takenIds) "$it-${platform.lowercase()}" else it }
     val cooldown = 180 - min(s.submissionCount * 15, 150)
     val lvl = Xp.level(Xp.total(s, LocalD.current.appLibrary.size)); val rank = stringResource(R.string.community_lvl, lvl, Xp.title(lvl)); val rankIcon = Sym.MilitaryTech
-    val source = remember(f.repoUrl, f.mode, platform) { if (repoForm && (tv || f.mode == "manual") && f.repoUrl.isNotBlank()) parseRepoSource(f.repoUrl) else null }
+    // Parsing the link must not be able to take the screen down with it: a class-initialisation or linkage error here
+    // would throw during composition, where nothing can catch it and the app dies on paste.
+    val source = remember(f.repoUrl, f.mode, platform) {
+        if (repoForm && (tv || f.mode == "manual") && f.repoUrl.isNotBlank()) runCatching { parseRepoSource(f.repoUrl) }.getOrNull() else null
+    }
     var lastKey by remember { mutableStateOf("") }
     LaunchedEffect(source) {
         val src = source ?: run { lastKey = ""; if (f.autoStatus != "idle") f = f.clearAuto(); return@LaunchedEffect }
@@ -1048,9 +1065,14 @@ fun SubmissionSheet(vm: MainViewModel, onDismiss: () -> Unit) = OrionSheet(onDis
         if (lastKey.isNotEmpty()) { f = f.clearAuto(); lastKey = "" }
         f = f.copy(autoStatus = "loading", autoMsg = ctx.getString(R.string.community_detecting_description_package_name_icon_and_screenshots))
         delay(650)
+        // Everything below runs inside a coroutine: an uncaught Throwable (including a linkage Error) crashes the app
+        // instead of reporting anything, so the whole job is guarded and cancellation is passed through untouched.
+        try {
         runCatching { detectRepo(src, s.orbitTokens(), preferTv = tv) }.onSuccess { d ->
             lastKey = key
             val p = f
+            val existingEntry = catalogEntriesMatching(vm.allApps(), src.repoPath, d.packageName ?: p.packageName).firstOrNull()
+            val dupMsg = existingEntry?.let { ctx.getString(R.string.community_repo_already_in_catalog, it.name, it.platform) }
             f = p.copy(
                 author = if (d.author != null && (p.author.isEmpty() || p.author == p.autoAuthor)) d.author else p.author, autoAuthor = d.author ?: p.autoAuthor,
                 name = if (d.name != null && (p.name.isEmpty() || p.name == p.autoName)) d.name else p.name,
@@ -1065,8 +1087,39 @@ fun SubmissionSheet(vm: MainViewModel, onDismiss: () -> Unit) = OrionSheet(onDis
                 keyword = if (d.releaseHint != null && (!p.manualKeyword || p.keyword == p.autoKeyword)) d.releaseHint else if (d.releaseHint == null && p.autoKeyword.isNotEmpty() && p.keyword == p.autoKeyword) "apk" else p.keyword,
                 autoKeyword = d.releaseHint.orEmpty(),
                 topics = d.topics, autoName = d.name ?: p.autoName, autoDesc = d.description ?: p.autoDesc, autoPkg = d.packageName ?: p.autoPkg,
-                autoStatus = if (d.packageName != null || d.description != null || d.icon != null || d.shots.isNotEmpty()) "success" else "error", autoMsg = autofillMessage(ctx, d))
-        }.onFailure { f = f.copy(autoStatus = "error", autoMsg = ctx.getString(R.string.community_could_not_auto_detect_repo_metadata)) }
+                // Any answer from the repo counts as a result: the name and author alone are already filled in. A host that
+                // is throttling this address says so specifically, because "could not auto-detect" sent people looking for
+                // a broken link when the link was fine.
+                autoStatus = if (d.reached) "success" else "error",
+                // The repository may already be in the catalog under another entry (a TV build of a phone app, a separate
+                // package from the same source): say so while the form is being filled in, not after review (#342).
+                autoMsg = when {
+                    !d.reached && d.blocked -> ctx.getString(R.string.community_host_is_limiting_requests)
+                    else -> dupMsg ?: autofillMessage(ctx, d)
+                })
+        }.onFailure { e ->
+            // Never leave the form empty because a request failed: the link alone names the app and its author, and the
+            // reason is shown so a throttled host or a typo is obvious instead of hidden behind one generic sentence.
+            Log.w("OrionDetect", "auto-detect failed for ${src.provider}/${src.repoPath}", e)
+            val reason = com.orion.store.data.detectFailureReason(e)
+            val p = f
+            val label = runCatching { com.orion.store.data.humanizeRepoName(src.repo) }.getOrDefault(src.repo)
+            f = p.copy(
+                name = if (p.name.isEmpty() || p.name == p.autoName) label else p.name,
+                author = if (p.author.isEmpty() || p.author == p.autoAuthor) src.owner else p.author,
+                autoName = if (p.autoName.isEmpty()) label else p.autoName,
+                autoAuthor = if (p.autoAuthor.isEmpty()) src.owner else p.autoAuthor,
+                autoStatus = "error",
+                autoMsg = ctx.getString(R.string.community_detect_failed_reason, reason),
+            )
+        }
+        } catch (t: Throwable) {
+            // A linkage error (ExceptionInInitializerError and friends) is an Error, not an Exception: without this the app
+            // crashed on paste. Cancellation still propagates so the effect can be restarted normally.
+            if (t is kotlinx.coroutines.CancellationException) throw t
+            Log.e("OrionDetect", "auto-detect aborted for ${src.provider}/${src.repoPath}", t)
+            f = f.copy(autoStatus = "error", autoMsg = ctx.getString(R.string.community_detect_failed_reason, com.orion.store.data.detectFailureReason(t)))
+        }
     }
     // Category follows the name, description and repo topics, learned from how the catalog files its apps, until the user picks one
     val apps = vm.allApps()
@@ -1127,7 +1180,13 @@ fun SubmissionSheet(vm: MainViewModel, onDismiss: () -> Unit) = OrionSheet(onDis
                 put("screenshots", shots); put("platform", platform)
             }
         }
-        issue = submissionIssueUrl(pretty.encodeToString(JsonArray.serializer(), JsonArray(listOf(app))), 1, app["name"]?.jsonPrimitive?.contentOrNull, STORE_VERSION)
+        // Warn in the issue text, not only on screen: the reviewer sees the existing entry straight away (#342).
+        val repoPath = runCatching { parseRepoSource(f.repoUrl)?.repoPath }.getOrNull()
+        val existing = catalogEntriesMatching(vm.allApps(), repoPath, f.packageName)
+        val dupNote = existing.firstOrNull()?.let { hit ->
+            ctx.getString(R.string.community_repo_note_in_catalog, hit.name, hit.platform)
+        }
+        issue = submissionIssueUrl(pretty.encodeToString(JsonArray.serializer(), JsonArray(listOf(app))), 1, app["name"]?.jsonPrimitive?.contentOrNull, STORE_VERSION, dupNote)
         vm.set { it.registerSubmission(System.currentTimeMillis()) }; vm.haptic(H.SUCCESS); vm.sound(SoundEvent.APP_SUBMIT)
     }
     issue?.let { url ->

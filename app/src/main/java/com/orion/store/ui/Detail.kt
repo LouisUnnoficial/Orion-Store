@@ -20,6 +20,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -86,15 +88,15 @@ fun DetailScreen(vm: MainViewModel, base: AppItem) {
     val emailFallbackMsg = stringResource(R.string.detail_no_email_copied)
     val hideToast = stringResource(R.string.detail_hidden_from_store, base.name)
     val unhideToast = stringResource(R.string.detail_shown_in_store, base.name)
-    val liveBase = remember(base, d.orbit, s.orbitMinAgeDays, s.stableOnly, s.orbitIncludePre, s.appStreams, s.installedVersions) {
+    val liveBase = remember(base, d.orbit, s.orbitMinAgeDays, s.orbitIncludePre, s.appStreams, s.installedVersions) {
         if (!Orbit.owns(base.id)) base
         else d.orbit.firstOrNull { it.id == base.id }?.let { o ->
-            o.toItem(s.daysFor(o), s.orbitStreamOf(o), allowPre = !s.stableOnly && (o.includePre || s.orbitIncludePre))
+            o.toItem(s.daysFor(o), s.orbitStreamOf(o), allowPre = o.includePre || s.orbitIncludePre)
         } ?: base
     }
-    // Stable releases only: the version picker and Download see just the stable build. Apps with no stable release keep theirs.
-    val app = remember(liveBase, s.resolvedPackageNames, s.stableOnly) { liveBase.copy(packageName = s.resolvedPackageNames[liveBase.id] ?: liveBase.packageName,
-        availableVersions = if (s.stableOnly) liveBase.availableVersions.filter { it.type == "Stable" }.ifEmpty { liveBase.availableVersions } else liveBase.availableVersions) }
+    // Stable releases only: Orion Library's version picker and Download see just the stable build. Apps with no stable release keep theirs.
+    val app = remember(liveBase, s.resolvedPackageNames, s.stableOnly, s.includePreReleases) { liveBase.copy(packageName = s.resolvedPackageNames[liveBase.id] ?: liveBase.packageName,
+        availableVersions = if (s.stableOnly && !Orbit.owns(liveBase.id)) liveBase.availableVersions.filter { it.type == "Stable" }.ifEmpty { liveBase.availableVersions } else liveBase.availableVersions) }
     val isRelay = app.id.startsWith("shizu:")
     val isMagisk = app.id.startsWith("magisk:")
     val isExternalCatalog = isRelay || isMagisk
@@ -103,12 +105,33 @@ fun DetailScreen(vm: MainViewModel, base: AppItem) {
     val local = s.installedVersions[app.id]
         ?: if (isMagisk) vm.installedMagisk[app.id.removePrefix("magisk:")]?.version
         else normalizePackageName(app.packageName).takeIf { it.isNotEmpty() }?.let { vm.installedPackagesMap[it]?.version }
-    val needsUpdate = hasAvailableUpdate(app, local, activeStream, s.installedBuilds[app.id])
-    val installed = !local.isNullOrEmpty(); val upToDate = installed && !needsUpdate
+    val (devArch, devAbis) = remember { vm.tracker.deviceArch() }
+    val pkgInfo = vm.pkgInfoFor(app)
+    val build = s.installedBuilds[app.id]
+    val installerPkg = s.installSources[app.id].orEmpty()
+    val installed = !local.isNullOrEmpty()
+    val android = app.installsHere()
+    val foreignStoreBlocked = installed && android && !isMagisk && isForeignStoreManagedPatchedBuild(app, installerPkg, build)
+    // Judged exactly like the Updates lane, so an app page cannot claim an update the lane would not show.
+    val needsUpdate = hasAvailableUpdate(
+        app = app,
+        installed = local,
+        stream = activeStream,
+        build = build,
+        installedVersionCode = pkgInfo?.versionCode ?: 0L,
+        installedLastUpdateTime = pkgInfo?.lastUpdateTime ?: build?.lastUpdateTime ?: 0L,
+        installedApkSize = pkgInfo?.baseApkSize ?: build?.apkSize ?: 0L,
+        installedIsSplit = pkgInfo?.isSplit ?: false,
+        installerPkg = installerPkg,
+        enableRebuildDateCheck = s.enableRebuildDateCheck,
+        deviceArch = devArch,
+        abis = devAbis,
+        settings = s,
+    ) && (!isPatchedBuildApp(app) || vm.hasConfirmedUpdate(app))
+    val upToDate = installed && !needsUpdate && !foreignStoreBlocked
     val activeId = d.activeDownloads[app.id]; val cleanup = d.pendingCleanup[app.id]?.fileName; val ready = d.readyToInstall[app.id]
     val status = d.downloadStatus[app.id]; val progress = vm.dlProgress[app.id] ?: d.downloadProgress[app.id] ?: 0f
     val installing = vm.installingId == app.id; val scanning = vm.scanningId == app.id
-    val android = app.installsHere()
     val fallback = app.latestVersion == "Unknown" || app.version == "View on GitHub"
     val hasTarget = (app.downloadUrl.isNotEmpty() && app.downloadUrl != "#") || app.variants.isNotEmpty() || app.availableVersions.isNotEmpty()
     val unavailable = ready == null && cleanup == null && !installed && !hasTarget && app.latestVersion == "Latest" && app.size == "Varies"
@@ -128,11 +151,13 @@ fun DetailScreen(vm: MainViewModel, base: AppItem) {
     val undoLabel = stringResource(R.string.detail_undo)
 
     var target by remember(app.id) { mutableStateOf<VersionOption?>(null) }
+    val activeTarget = target?.takeIf { t -> app.availableVersions.any { it.tag == t.tag && it.version == t.version && it.type == t.type } }
     var versions by remember { mutableStateOf(false) }; var variants by remember { mutableStateOf(false) }
     var microG by remember { mutableStateOf(false) }; var shareSheet by remember { mutableStateOf(false) }
     var ignoreMenu by remember { mutableStateOf(false) }; var lightbox by remember { mutableStateOf<Int?>(null) }
     var cleanupPrompt by remember(app.id) { mutableStateOf(cleanup != null) }; var handled by remember(app.id) { mutableStateOf(false) }
     var cleaning by remember { mutableStateOf(false) }; var more by remember { mutableStateOf(false) }
+    var switchConfirm by remember(app.id) { mutableStateOf(false) }
     LaunchedEffect(cleanup) { if (cleanup != null) { if (!handled) cleanupPrompt = true } else { cleanupPrompt = false; handled = false } }
 
     fun microGThen(u: String?) {
@@ -142,11 +167,8 @@ fun DetailScreen(vm: MainViewModel, base: AppItem) {
     fun proceed(v: VersionOption) {
         val picks = v.variants.filter(::isInstallableVariant).ifEmpty { v.variants }
         if (picks.size > 1) {
-            // Lock variant: auto-pick the preferred architecture when available, skipping the picker
-            if (s.lockVariant && s.preferredVariant.isNotEmpty()) {
-                val pref = picks.firstOrNull { it.arch.equals(s.preferredVariant, true) }
-                if (pref != null) { microGThen(pref.url); return }
-            }
+            // Lock variant: skip the picker only when the locked arch has exactly one flavor
+            lockedVariantPick(picks, v.secondaryVariants, s)?.let { microGThen(it.url); return }
             target = v; variants = true
         } else microGThen(picks.firstOrNull()?.url ?: app.downloadUrl)
     }
@@ -155,16 +177,14 @@ fun DetailScreen(vm: MainViewModel, base: AppItem) {
         when {
             u != null -> microGThen(u)
             ready != null -> vm.download(app)
-            target == null && app.availableVersions.size > 1 -> versions = true
+            activeTarget == null && app.availableVersions.size > 1 -> versions = true
             else -> {
-                val v = target ?: app.availableVersions.firstOrNull()
+                val v = activeTarget ?: app.availableVersions.firstOrNull()
                 if (v != null) proceed(v) else {
                     val picks = app.variants.filter(::isInstallableVariant).ifEmpty { app.variants }
                     if (picks.size > 1) {
-                        if (s.lockVariant && s.preferredVariant.isNotEmpty()) {
-                            val pref = picks.firstOrNull { it.arch.equals(s.preferredVariant, true) }
-                            if (pref != null) { microGThen(pref.url); return }
-                        }
+                        lockedVariantPick(picks, app.availableVersions.firstOrNull()?.secondaryVariants.orEmpty(), s)
+                            ?.let { microGThen(it.url); return }
                         variants = true
                     } else microGThen(picks.firstOrNull()?.url ?: app.downloadUrl)
                 }
@@ -196,7 +216,7 @@ fun DetailScreen(vm: MainViewModel, base: AppItem) {
         }
     }
 
-    val shown = target ?: app.availableVersions.firstOrNull { it.type == activeStream } ?: app.availableVersions.firstOrNull()
+    val shown = activeTarget ?: preferredVersionOption(app, activeStream) ?: app.availableVersions.firstOrNull()
     val directNotes = shown?.notes?.takeIf { it.isNotBlank() } ?: app.releaseNotes?.takeIf { it.isNotBlank() }
     val notesTag = (shown?.tag?.takeIf { it.isNotBlank() } ?: shown?.version?.takeIf { it.isNotBlank() && !it.equals("Latest", true) }).orEmpty()
     // Fetched as the page opens, not when the row scrolls in; null while loading, NOTES_FAILED when the call failed.
@@ -240,7 +260,7 @@ fun DetailScreen(vm: MainViewModel, base: AppItem) {
                                 if (orbitMatch != null) {
                                     DropdownMenuItem({ Text(stringResource(R.string.detail_view_in_orbit)) }, {
                                         more = false; vm.haptic(H.SELECTION)
-                                        vm.selectApp(orbitMatch.toItem(s.daysFor(orbitMatch), s.orbitStreamOf(orbitMatch), allowPre = !s.stableOnly && (orbitMatch.includePre || s.orbitIncludePre)))
+                                        vm.selectApp(orbitMatch.toItem(s.daysFor(orbitMatch), s.orbitStreamOf(orbitMatch), allowPre = orbitMatch.includePre || s.orbitIncludePre))
                                     }, leadingIcon = { Icon(Sym.CheckCircle, null, tint = cs.primary) })
                                 } else if (catalogSourceUrl(app) != null) {
                                     DropdownMenuItem({ Text(stringResource(R.string.detail_add_to_orbit)) }, { more = false; vm.addCatalogToOrbit(app) }, leadingIcon = { Icon(Sym.Orbit, null) })
@@ -251,8 +271,10 @@ fun DetailScreen(vm: MainViewModel, base: AppItem) {
                                 }
                             }
                             if (installed && android && !isMagisk) DropdownMenuItem({ Text(stringResource(R.string.detail_uninstall)) }, { more = false; vm.uninstall(app) }, leadingIcon = { Icon(Sym.Delete, null) })
-                            // Once installed the primary CTA is Open, so version and build pickers need a direct menu entry
-                            if (installed && android && !isMagisk && !unavailable && (app.availableVersions.size > 1 || app.variants.filter(::isInstallableVariant).size > 1)) {
+                            // Once installed (or when secondary keyword-filtered APKs exist), offer a menu entry to inspect other versions or extra APKs
+                            val hasHiddenApks = (activeTarget ?: shown)?.secondaryVariants.orEmpty().any(::isInstallableVariant)
+                            if (android && !isMagisk && !unavailable && (installed || hasHiddenApks) &&
+                                (app.availableVersions.size > 1 || app.variants.filter(::isInstallableVariant).size > 1 || hasHiddenApks)) {
                                 DropdownMenuItem({ Text(stringResource(R.string.detail_other_versions_and_builds)) }, {
                                     more = false; vm.haptic(H.SELECTION)
                                     if (app.availableVersions.size > 1) versions = true else { target = app.availableVersions.firstOrNull(); variants = true }
@@ -301,8 +323,8 @@ fun DetailScreen(vm: MainViewModel, base: AppItem) {
                     val h = Modifier.heightIn(min = ButtonDefaults.MediumContainerHeight)
                     val side = Modifier.size(ButtonDefaults.MediumContainerHeight)
                     val big = ButtonDefaults.textStyleFor(ButtonDefaults.MediumContainerHeight)
-                    @Composable fun Main(icon: ImageVector?, label: String, enabled: Boolean = true, busy: Boolean = false, onClick: () -> Unit) =
-                        Button(onClick, modifier = h.weight(1f), enabled = enabled, shapes = ButtonDefaults.shapesFor(ButtonDefaults.MediumContainerHeight)) {
+                    @Composable fun Main(icon: ImageVector?, label: String, enabled: Boolean = true, busy: Boolean = false, focus: androidx.compose.ui.focus.FocusRequester? = null, onClick: () -> Unit) =
+                        Button(onClick, modifier = h.weight(1f).let { m -> if (focus != null) m.focusRequester(focus) else m }, enabled = enabled, shapes = ButtonDefaults.shapesFor(ButtonDefaults.MediumContainerHeight)) {
                             if (busy) LoadingIndicator(Modifier.size(28.dp), color = LocalContentColor.current) else icon?.let { Icon(it, null) }
                             Spacer(Modifier.width(10.dp)); Text(label, style = big, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
@@ -331,7 +353,11 @@ fun DetailScreen(vm: MainViewModel, base: AppItem) {
                                 isZip -> if (s.rootMode) stringResource(R.string.detail_flash_module) else stringResource(R.string.detail_export_zip)
                                 else -> stringResource(R.string.logic_install_now)
                             }
-                            Main(if (isZip) Sym.BoltFilled else Sym.InstallMobile, readyLabel, enabled = !installing && vm.flashingId != app.id, busy = installing || vm.flashingId == app.id) { action() }
+                            // TV: when the download finishes the Download button is replaced by Install, so the remote's focus
+                            // would be lost; put it on Install.
+                            val installFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+                            if (Device.isTv) LaunchedEffect(Unit) { androidx.compose.runtime.withFrameNanos { }; runCatching { installFocus.requestFocus() } }
+                            Main(if (isZip) Sym.BoltFilled else Sym.InstallMobile, readyLabel, enabled = !installing && vm.flashingId != app.id, busy = installing || vm.flashingId == app.id, focus = installFocus) { action() }
                             Side(Sym.Delete, if (isZip) stringResource(R.string.detail_remove_zip) else stringResource(R.string.detail_remove_apk), enabled = !installing && vm.flashingId != app.id) { vm.haptic(H.MEDIUM); vm.deleteReadyFile(app, ready) }
                         }
                         cleanup != null && android && !isMagisk -> {
@@ -345,9 +371,16 @@ fun DetailScreen(vm: MainViewModel, base: AppItem) {
                             Side(Sym.Delete, stringResource(R.string.detail_uninstall)) { vm.uninstall(app) }
                             Main(Sym.OpenInNew, stringResource(R.string.myapps_open), onClick = ::launch)
                         }
+                        foreignStoreBlocked && android -> {
+                            Side(Sym.OpenInNew, stringResource(R.string.myapps_open), onClick = ::launch)
+                            Main(Sym.SwapHoriz, stringResource(R.string.detail_switch_to_this_build), enabled = !installing) {
+                                vm.haptic(H.WARNING); switchConfirm = true
+                            }
+                        }
                         TRACK_ONLY_TAG in app.tags && ready == null -> Main(Sym.Visibility, stringResource(R.string.guide_track_only)) { app.repoUrl?.let { vm.tracker.open(it) } }
                         else -> {
-                            val offerOpt = preferredVersionOption(app, activeStream)
+                            val resolved = resolveTargetVariant(app, activeStream, build?.variantKey, s, devArch, devAbis)
+                            val offerOpt = resolved.option ?: preferredVersionOption(app, activeStream)
                             val (icon, label) = when {
                                 unavailable -> Sym.Block to stringResource(R.string.detail_currently_unavailable)
                                 fallback -> Sym.Code to stringResource(R.string.detail_view_on_github)
@@ -355,8 +388,8 @@ fun DetailScreen(vm: MainViewModel, base: AppItem) {
                                 needsUpdate -> Sym.SystemUpdate to formatUpdateTransition(
                                     local,
                                     offerOpt?.displayVersion() ?: preferredVersion(app, activeStream),
-                                    s.installedBuilds[app.id],
-                                    offerOpt?.date.orEmpty(),
+                                    build,
+                                    resolved.releaseDate.ifBlank { offerOpt?.date.orEmpty() },
                                 )
                                 isMagisk -> Sym.Download to stringResource(R.string.detail_download_zip)
                                 app.platform == Platform.PC -> Sym.DesktopWindows to stringResource(R.string.detail_get_on_pc)
@@ -402,7 +435,8 @@ fun DetailScreen(vm: MainViewModel, base: AppItem) {
                             Icon(if (app.stars != null) Sym.StarFilled else Sym.Download, null, Modifier.size(14.dp), tint = cs.tertiary); Spacer(Modifier.width(4.dp))
                             Text(counts.joinToString(" · "), style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
-                        statusText(app)?.let { (t, c) -> Text(t, style = MaterialTheme.typography.labelLarge, color = c, modifier = Modifier.padding(top = 2.dp)) }
+                        if (foreignStoreBlocked) Text(stringResource(R.string.detail_installed_via_other_store), style = MaterialTheme.typography.labelLarge, color = Caution, modifier = Modifier.padding(top = 2.dp))
+                        else statusText(app)?.let { (t, c) -> Text(t, style = MaterialTheme.typography.labelLarge, color = c, modifier = Modifier.padding(top = 2.dp)) }
                         if (cleanup != null) Box(Modifier.padding(top = 6.dp)) { Tag(stringResource(R.string.detail_pending_cleanup), Caution, Sym.CleaningServices) }
                         else if (external) Box(Modifier.padding(top = 6.dp)) { Tag(stringResource(R.string.detail_hosted_on, domain), Caution, Sym.OpenInNew) }
                     }
@@ -422,14 +456,22 @@ fun DetailScreen(vm: MainViewModel, base: AppItem) {
                     // Tier 0 bakes version and size at build time and tier 3 is the live truth, so while the
                     // fetch is in flight the value is withheld rather than shown and swapped a second later.
                     val shownVer = if (resolvingMeta) "\u2026" else rawVer
-                    val rawSize = shown?.variants?.firstOrNull()?.size?.takeIf { it > 0L }?.let(CatalogProcessor::formatSize) ?: app.size
+                    val rawSize = (resolveTargetVariant(app, activeStream, build?.variantKey, s, devArch, devAbis).variant ?: shown?.variants?.firstOrNull())
+                        ?.size?.takeIf { it > 0L }?.let(CatalogProcessor::formatSize) ?: app.size
                     val shownSize = if (resolvingMeta) "\u2026" else rawSize
-                    Cell({
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(shownVer, style = MaterialTheme.typography.titleMediumEmphasized, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            if (shown != null && shown.type != "Stable") StreamBadge(shown.type)
-                        }
-                    }, stringResource(R.string.detail_version))
+                    val canPickVersion = !isMagisk && !unavailable && app.availableVersions.size > 1
+                    Cell(
+                        value = {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(shownVer, style = MaterialTheme.typography.titleMediumEmphasized, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                if (shown != null && shown.type != "Stable") StreamBadge(shown.type)
+                                if (canPickVersion) Icon(Sym.ExpandMore, stringResource(R.string.detail_select_version), Modifier.size(16.dp), tint = cs.primary)
+                            }
+                        },
+                        label = stringResource(R.string.detail_version),
+                        labelColor = if (canPickVersion) cs.primary else cs.onSurfaceVariant,
+                        onClick = if (canPickVersion) { { vm.haptic(H.SELECTION); versions = true } } else null,
+                    )
                     divider()
                     Cell({ Text(shownSize.ifBlank { if (resolving || resolvingMeta) "…" else "Varies" }, style = MaterialTheme.typography.titleMediumEmphasized, maxLines = 1) }, stringResource(R.string.detail_size))
                     divider()
@@ -461,7 +503,10 @@ fun DetailScreen(vm: MainViewModel, base: AppItem) {
                         if (idx != lastIdx) { lastIdx = idx; vm.sound(SoundEvent.SCREENSHOT_SCROLL) }
                     }
                 }
-                LazyRow(Modifier.reveal(1).padding(top = 8.dp), shotsState, contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                // Fixed carousel height: each screenshot keeps its own aspect ratio, but the row must not resize as the
+                // visible shots change, or everything below it jumps while scrolling. Shots shorter than the row are
+                // centred inside it.
+                LazyRow(Modifier.reveal(1).padding(top = 8.dp).height(tall), shotsState, contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                     items(shots.size) { i ->
                         Shot(shots[i], wide, tall, Modifier.reveal(i), portrait = portrait) { lightbox = i; vm.haptic(H.SELECTION) }
                     }
@@ -573,7 +618,7 @@ fun DetailScreen(vm: MainViewModel, base: AppItem) {
             item("info") { Column(Modifier.reveal(5)) {
                 var open by rememberSaveable { mutableStateOf(false) }
                 val rows = listOfNotNull(
-                    local?.takeIf { installed }?.let { Triple(Sym.CheckCircle, stringResource(R.string.detail_installed), it) }, Triple(Sym.Person, stringResource(R.string.settings_developer), app.author), Triple(Sym.Storage, stringResource(R.string.detail_size), app.size),
+                    local?.takeIf { installed }?.let { Triple(Sym.CheckCircle, stringResource(R.string.detail_installed), it) }, Triple(Sym.Person, stringResource(R.string.settings_developer), app.author), Triple(Sym.Storage, stringResource(R.string.detail_size), (resolveTargetVariant(app, activeStream, build?.variantKey, s, devArch, devAbis).variant ?: app.variants.firstOrNull())?.size?.takeIf { it > 0L }?.let(CatalogProcessor::formatSize) ?: app.size),
                     app.githubRepo?.takeIf { it.isNotBlank() }?.let { Triple(Sym.BrandGitHub, "GitHub", it) }, app.gitlabRepo?.takeIf { it.isNotBlank() }?.let { Triple(Sym.BrandGitLab, "GitLab", it) },
                     app.codebergRepo?.takeIf { it.isNotBlank() }?.let { Triple(Sym.BrandCodeberg, "Codeberg", it) },
                     app.packageName?.takeIf { it.isNotBlank() }?.let { Triple(Sym.Package2, stringResource(R.string.detail_package), it) },
@@ -624,9 +669,12 @@ fun DetailScreen(vm: MainViewModel, base: AppItem) {
         LazyColumn(Modifier.fillMaxWidth().height(versionCap).navigationBarsPadding(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
             items(app.availableVersions.size, key = { app.availableVersions[it].let { v -> "${v.tag}|${v.version}|$it" } }) { i ->
                 val v = app.availableVersions[i]
-                SegmentedListItem({ versions = false; target = v; proceed(v) }, ListItemDefaults.segmentedShapes(i, app.availableVersions.size), colors = ListItemDefaults.segmentedColors(containerColor = cs.surfaceContainerHigh),
-                    leadingContent = { IconBox(Sym.Layers, streamColor(v.type)) }, trailingContent = { Icon(Sym.ChevronRight, null) },
-                    supportingContent = { Text(v.date) }) {
+                val isCurrent = v.type == (activeTarget?.type ?: activeStream) && v.displayVersion() == (shown?.displayVersion() ?: "")
+                SegmentedListItem({ versions = false; target = v; proceed(v) }, ListItemDefaults.segmentedShapes(i, app.availableVersions.size),
+                    colors = ListItemDefaults.segmentedColors(containerColor = if (isCurrent) cs.secondaryContainer else cs.surfaceContainerHigh),
+                    leadingContent = { IconBox(Sym.Layers, streamColor(v.type)) },
+                    trailingContent = { Icon(if (isCurrent) Sym.Check else Sym.ChevronRight, null) },
+                    supportingContent = { Text(v.date.take(10)) }) {
                     Row(verticalAlignment = Alignment.CenterVertically) { Text(v.displayVersion(), fontWeight = FontWeight.Bold); Spacer(Modifier.width(8.dp)); StreamBadge(v.type) }
                 }
             }
@@ -635,20 +683,48 @@ fun DetailScreen(vm: MainViewModel, base: AppItem) {
 
     if (variants) OrionSheet({ variants = false; target = null }) {
         val (raw, abis) = remember { vm.tracker.deviceArch() }
-        val list2 = remember(target, app.variants) {
-            (target?.variants ?: app.variants)
-                .filter(::isInstallableVariant)
-                .distinctBy { it.url }.map { it to archCompat(it.arch, raw, abis) }
+        val baseOpt = activeTarget ?: shown
+        var showAllApks by remember(variants, baseOpt?.tag, baseOpt?.version) { mutableStateOf(false) }
+        val rawPrimary = remember(activeTarget, shown, app.variants) {
+            (activeTarget?.variants ?: shown?.variants ?: app.variants).filter(::isInstallableVariant).distinctBy { it.url }
+        }
+        val deviceFormFactor = with(LocalContext.current) { remember { if (Device.isTv) FormFactor.TV else if (packageManager.hasSystemFeature("android.hardware.type.watch")) FormFactor.WATCH else FormFactor.PHONE } }
+        val rawSecondary = remember(baseOpt) {
+            baseOpt?.secondaryVariants.orEmpty().filter(::isInstallableVariant)
+        }
+        // With a locked variant the sheet shows only that arch by default; other-arch builds move into the
+        // hidden section below so they stay reachable. Labels still resolve against the full set.
+        val (shownPrimary, hiddenRaw) = remember(rawPrimary, rawSecondary, s.lockVariant, s.preferredVariant) {
+            lockedPickerSplit(rawPrimary, rawSecondary, s)
+        }
+        val list2 = remember(shownPrimary, raw, abis, deviceFormFactor, s.lockVariant, s.preferredVariant) {
+            shownPrimary.map { it to archCompat(it.arch, raw, abis) }
+                .sortedWith(compareByDescending<Pair<AppVariant, Pair<Boolean, Boolean>>> { it.second.second }.thenByDescending { it.second.first })
+                .let { applyFormFactor(it, deviceFormFactor) }
+                // With a locked arch the shown rows are already flavor-ranked, so only the first
+                // row earns the Recommended badge; the rest keep the compatibility hint. Promoted
+                // secondary builds sit in this list, so they can earn it; hidden rows never do.
+                .let { rows ->
+                    if (!s.lockVariant || s.preferredVariant.isEmpty()) rows
+                    else rows.mapIndexed { i, (v, c) -> v to (c.first to (c.second && i == 0)) }
+                }
+        }
+        val hiddenList = remember(hiddenRaw, raw, abis) {
+            hiddenRaw
+                // Hidden rows are never the recommended pick, whether the app's own filter left them out
+                // (SystemWebView builds beside the browser, for one) or the arch lock tucked them away.
+                // Only the compatibility hint survives; the Recommended badge is cleared here.
+                .map { it to secondaryArchCompat(it.arch, raw, abis) }
                 .sortedWith(compareByDescending<Pair<AppVariant, Pair<Boolean, Boolean>>> { it.second.second }.thenByDescending { it.second.first })
         }
-        val allVariants = remember(list2) { list2.map { it.first } }
+        val allVariants = remember(rawPrimary, rawSecondary) { (rawPrimary + rawSecondary).distinctBy { it.url } }
         Row(Modifier.padding(horizontal = 24.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(stringResource(R.string.detail_select_download_option), style = MaterialTheme.typography.headlineSmallEmphasized)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(stringResource(R.string.detail_target), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant); Spacer(Modifier.width(6.dp))
-                    Text(target?.displayVersion() ?: app.latestVersion.removePrefix("v"), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold); Spacer(Modifier.width(6.dp))
-                    StreamBadge(target?.type ?: activeStream)
+                    Text(baseOpt?.displayVersion()?.removePrefix("v") ?: app.latestVersion.removePrefix("v"), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold); Spacer(Modifier.width(6.dp))
+                    StreamBadge(baseOpt?.type ?: activeStream)
                 }
             }
         }
@@ -662,42 +738,47 @@ fun DetailScreen(vm: MainViewModel, base: AppItem) {
                 if (normalizeArch(raw) != Arch.Unknown) Tag(stringResource(R.string.detail_your_phone), cs.primary)
             }
         }
-        Column(Modifier.weight(1f, false).heightIn(max = (LocalConfiguration.current.screenHeightDp * 0.55f).dp).verticalScroll(rememberScrollState()).navigationBarsPadding().padding(horizontal = 16.dp).padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
-            list2.forEachIndexed { i, (v, c) ->
-                val (compat, rec) = c
-                val displayName = variantLabel(v, allVariants)
-                val sizeStr = v.size?.let(CatalogProcessor::formatSize)
-                val subText = listOfNotNull(
-                    if (compat) stringResource(R.string.detail_compatible) else stringResource(R.string.detail_may_not_compatible),
-                    sizeStr
-                ).joinToString(" · ")
-                val shapes = ListItemDefaults.segmentedShapes(i, list2.size)
-                val isTv = "tv" in v.arch.lowercase() || "tv" in displayName.lowercase()
-                SegmentedListItem(
-                    onClick = { if (s.lockVariant && s.preferredVariant.isEmpty()) vm.set { it.copy(preferredVariant = v.arch) }; variants = false; action(v.url) },
-                    shapes = shapes,
-                    modifier = if (rec) Modifier.border(1.5.dp, cs.primary.copy(alpha = 0.45f), shapes.shape) else Modifier,
-                    colors = if (rec) ListItemDefaults.segmentedColors(containerColor = cs.primaryContainer, contentColor = cs.onPrimaryContainer) else ListItemDefaults.segmentedColors(containerColor = cs.surfaceContainerHigh),
-                    leadingContent = {
-                        Box(
-                            Modifier.size(42.dp)
-                                .clip(if (rec) MaterialShapes.Cookie6Sided.toShape() else CircleShape)
-                                .background(if (rec) cs.primary else cs.primary.copy(alpha = 0.1f)),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(if (isTv) Sym.Tv else Sym.DeveloperBoard, null, tint = if (rec) cs.onPrimary else cs.primary)
+        @Composable fun VariantRow(i: Int, count: Int, v: AppVariant, c: Pair<Boolean, Boolean>) {
+            val (compat, rec) = c
+            val displayName = variantLabel(v, allVariants)
+            val sizeStr = v.size?.let(CatalogProcessor::formatSize)
+            val rawFile = v.name.ifBlank { v.url.substringBefore('?').substringAfterLast('/') }
+            val subText = listOfNotNull(
+                if (compat) stringResource(R.string.detail_compatible) else stringResource(R.string.detail_may_not_compatible),
+                sizeStr
+            ).joinToString(" · ")
+            val shapes = ListItemDefaults.segmentedShapes(i, count)
+            val isTv = "tv" in v.arch.lowercase() || "tv" in displayName.lowercase()
+            SegmentedListItem(
+                onClick = { if (s.lockVariant && s.preferredVariant.isEmpty()) vm.set { it.copy(preferredVariant = v.arch) }; variants = false; action(v.url) },
+                shapes = shapes,
+                modifier = if (rec) Modifier.border(1.5.dp, cs.primary.copy(alpha = 0.45f), shapes.shape) else Modifier,
+                colors = when {
+                    rec -> ListItemDefaults.segmentedColors(containerColor = cs.primaryContainer, contentColor = cs.onPrimaryContainer)
+                    compat -> ListItemDefaults.segmentedColors(containerColor = cs.surfaceContainerHigh)
+                    else -> ListItemDefaults.segmentedColors(containerColor = cs.surfaceContainerLow)
+                },
+                leadingContent = {
+                    Box(
+                        Modifier.size(42.dp)
+                            .clip(if (rec) MaterialShapes.Cookie6Sided.toShape() else CircleShape)
+                            .background(if (rec) cs.primary else if (compat) cs.primary.copy(alpha = 0.1f) else cs.error.copy(alpha = 0.12f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(if (isTv) Sym.Tv else Sym.DeveloperBoard, null, tint = if (rec) cs.onPrimary else if (compat) cs.primary else cs.error)
+                    }
+                },
+                trailingContent = {
+                    if (rec) {
+                        Box(Modifier.size(34.dp).clip(CircleShape).background(cs.primary), contentAlignment = Alignment.Center) {
+                            Icon(Sym.Download, null, Modifier.size(18.dp), tint = cs.onPrimary)
                         }
-                    },
-                    trailingContent = {
-                        if (rec) {
-                            Box(Modifier.size(34.dp).clip(CircleShape).background(cs.primary), contentAlignment = Alignment.Center) {
-                                Icon(Sym.Download, null, Modifier.size(18.dp), tint = cs.onPrimary)
-                            }
-                        } else {
-                            Icon(Sym.Download, null)
-                        }
-                    },
-                    supportingContent = {
+                    } else {
+                        Icon(Sym.Download, null)
+                    }
+                },
+                supportingContent = {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         if (rec) {
                             FlowRow(
                                 Modifier.padding(top = 4.dp),
@@ -716,11 +797,46 @@ fun DetailScreen(vm: MainViewModel, base: AppItem) {
                                 }
                             }
                         } else {
-                            Text(subText)
+                            Text(subText, color = if (compat) cs.onSurfaceVariant else cs.error)
                         }
-                    },
+                        if (rawFile.isNotBlank()) {
+                            Text(
+                                rawFile,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = if (rec) cs.onPrimaryContainer.copy(alpha = 0.78f) else cs.onSurfaceVariant.copy(alpha = 0.85f),
+                            )
+                        }
+                    }
+                },
+            ) {
+                Text(displayName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            }
+        }
+        Column(Modifier.weight(1f, false).heightIn(max = (LocalConfiguration.current.screenHeightDp * 0.55f).dp).verticalScroll(rememberScrollState()).navigationBarsPadding().padding(horizontal = 16.dp).padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
+            list2.forEachIndexed { i, (v, c) -> VariantRow(i, list2.size, v, c) }
+            if (hiddenList.isNotEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                val turn by animateFloatAsState(if (showAllApks) 180f else 0f, MaterialTheme.motionScheme.defaultSpatialSpec(), label = "all_apks")
+                SegmentedListItem(
+                    onClick = { vm.haptic(H.SELECTION); showAllApks = !showAllApks },
+                    shapes = ListItemDefaults.segmentedShapes(0, if (showAllApks) hiddenList.size + 1 else 1),
+                    colors = ListItemDefaults.segmentedColors(containerColor = if (showAllApks) cs.secondaryContainer else cs.surfaceContainer),
+                    leadingContent = { IconBox(Sym.Layers, if (showAllApks) cs.onSecondaryContainer else cs.primary) },
+                    trailingContent = { Icon(Sym.ExpandMore, null, Modifier.graphicsLayer { rotationZ = turn }) },
+                    supportingContent = { Text(stringResource(R.string.detail_extra_apk_hint), maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 ) {
-                    Text(displayName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text(
+                        if (showAllApks) stringResource(R.string.detail_hide_extra_apks)
+                        else stringResource(R.string.detail_show_all_apks, hiddenList.size),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                AnimatedVisibility(showAllApks, enter = expandVertically(MaterialTheme.motionScheme.defaultSpatialSpec()) + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
+                        hiddenList.forEachIndexed { idx, (hv, hc) -> VariantRow(idx + 1, hiddenList.size + 1, hv, hc) }
+                    }
                 }
             }
         }
@@ -742,6 +858,21 @@ fun DetailScreen(vm: MainViewModel, base: AppItem) {
                 append(stringResource(R.string.detail_the_apk_for)); withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append(app.name) }; append(stringResource(R.string.detail_is_no_longer_needed))
             })
         })
+
+    if (switchConfirm) AlertDialog(
+        { switchConfirm = false },
+        confirmButton = {
+            Button(
+                { switchConfirm = false; vm.switchToBuild(app) },
+                shapes = ButtonDefaults.shapes(),
+                colors = ButtonDefaults.buttonColors(cs.error, cs.onError),
+            ) { Text(stringResource(R.string.detail_uninstall_and_install)) }
+        },
+        dismissButton = { TextButton({ switchConfirm = false }) { Text(stringResource(R.string.common_cancel)) } },
+        icon = { Icon(Sym.Warning, null, tint = Caution) },
+        title = { Text(stringResource(R.string.detail_switch_build_title, app.name)) },
+        text = { Text(stringResource(R.string.detail_switch_build_body)) },
+    )
 
     if (shareSheet) ShareLinksSheet(vm, app) { shareSheet = false }
     if (inspecting) InspectSheet(vm, app) { inspecting = false }
@@ -767,7 +898,7 @@ private fun WhatsNew(vm: MainViewModel, v: VersionOption?, notes: String?, updat
                 Spacer(Modifier.width(16.dp))
                 Column(Modifier.weight(1f)) {
                     Text(stringResource(R.string.about_what_s_new), style = MaterialTheme.typography.titleMedium)
-                    Text(listOfNotNull(v?.displayVersion()?.let { if (update) stringResource(R.string.detail_update_to, it.removePrefix("v")) else stringResource(R.string.detail_version_label, it.removePrefix("v")) }, v?.date?.ifBlank { null }).joinToString(" · "),
+                    Text(listOfNotNull(v?.displayVersion()?.let { if (update) stringResource(R.string.detail_update_to, it.removePrefix("v")) else stringResource(R.string.detail_version_label, it.removePrefix("v")) }, v?.date?.take(10)?.ifBlank { null }).joinToString(" · "),
                         style = MaterialTheme.typography.bodyMedium, color = if (update) fg.copy(.8f) else cs.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 Icon(Sym.ExpandMore, if (open) stringResource(R.string.detail_hide_changelog) else stringResource(R.string.detail_show_changelog), Modifier.graphicsLayer { rotationZ = turn })
@@ -776,9 +907,12 @@ private fun WhatsNew(vm: MainViewModel, v: VersionOption?, notes: String?, updat
                 null -> Box(Modifier.fillMaxWidth().padding(bottom = 18.dp), contentAlignment = Alignment.Center) { LoadingIndicator(Modifier.size(40.dp), color = fg) }
                 NOTES_FAILED, "" -> Text(if (notes.isEmpty()) stringResource(R.string.detail_this_release_came_without_notes) else stringResource(R.string.detail_could_not_load_the_release_notes),
                     Modifier.padding(start = 20.dp, end = 20.dp, bottom = 18.dp), style = MaterialTheme.typography.bodyMedium, color = fg.copy(.8f))
-                else -> SelectionContainer {
-                    Text(notesText(notes), Modifier.padding(start = 20.dp, end = 20.dp, bottom = 18.dp).heightIn(max = 560.dp).verticalScroll(rememberScrollState()),
-                        style = MaterialTheme.typography.bodyMedium, color = fg.copy(.9f))
+                // The scroll sits outside SelectionContainer so a drag on the text reaches it; the card keeps a capped height for long notes
+                else -> Box(Modifier.heightIn(max = 560.dp).verticalScroll(rememberScrollState())) {
+                    SelectionContainer {
+                        Text(notesText(notes), Modifier.padding(start = 20.dp, end = 20.dp, bottom = 18.dp),
+                            style = MaterialTheme.typography.bodyMedium, color = fg.copy(.9f))
+                    }
                 }
             }
         }

@@ -168,22 +168,27 @@ private fun Home(vm: MainViewModel) {
                 // A top dock floats over the first row, so the content starts under it (scaled like the dock itself)
                 val dockH = 80.dp * s.bottomNavScale.coerceIn(.8f, 1.2f)
                 val inner = PaddingValues(top = top + if (topDock) dockH else 0.dp, bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + if (bottomDock) 84.dp else 16.dp)
-                // Fade-through on effects springs: a bouncy spatial scale wobbled the whole screen. Each tab keeps its saved state (scroll, entrances) while away.
-                val fx = MaterialTheme.motionScheme.defaultEffectsSpec<Float>(); val fast = MaterialTheme.motionScheme.fastEffectsSpec<Float>()
+                // Tab switches swap instantly. The fade-through used to compose and draw both screens at once, and with a
+                // grid full of artwork the incoming tab's icons loaded while the outgoing one was still on screen: that is
+                // what read as a laggy, glitchy switch. Each tab keeps its saved state (scroll, entrances) while away.
                 val saved = rememberSaveableStateHolder()
-                AnimatedContent(vm.tab, Modifier.fillMaxSize(), transitionSpec = { (fadeIn(fx) + scaleIn(fx, .98f)) togetherWith fadeOut(fast) }, label = "tab") { t ->
-                    saved.SaveableStateProvider(t.name) {
-                        when (t) {
+                Box(Modifier.fillMaxSize()) {
+                    saved.SaveableStateProvider(vm.tab.name) {
+                        when (vm.tab) {
                             Tab.MYAPPS -> MyAppsTab(vm, inner)
                             Tab.ORBIT -> OrbitTab(vm, inner)
                             Tab.SHIZU -> RelayTab(vm, inner)
                             Tab.MAGISK -> MagiskTab(vm, inner)
                             Tab.ABOUT -> AboutTab(vm, inner)
-                            else -> StoreTab(vm, t.platform ?: Platform.ANDROID, inner)
+                            else -> StoreTab(vm, vm.tab.platform ?: Platform.ANDROID, inner)
                         }
                     }
                 }
             }
+            // The dock coach sits under the nav: the scrim swallows every touch on the page, while the dock stays interactive
+            // so the gesture it asks for is the one that ends it.
+            if (!rail && vm.dockCoach) DockSwipeCoach(vm, topDock)
+            LaunchedEffect(rail, vm.dockCoach) { if (rail && vm.dockCoach) vm.dockCoach = false }
             if (!rail) CompositionLocalProvider(LocalDensity provides navDensity) {
                 FloatingNav(vm, dock1, dock2, updateCount, vm.navShown, topDock, Modifier.align(if (topDock) Alignment.TopCenter else Alignment.BottomCenter))
             }
@@ -233,6 +238,53 @@ fun navPlacement(): String {
     return LocalS.current.wideNav.takeIf { it == "bottom" || it == "top" } ?: "rail"
 }
 
+/** Points at the dock and asks for the swipe, then gets out of the way. Nothing dismisses it but a real dock switch: the scrim
+ *  consumes every touch on the page, and Back is swallowed too. */
+@Composable
+private fun BoxScope.DockSwipeCoach(vm: MainViewModel, top: Boolean) {
+    val cs = MaterialTheme.colorScheme
+    val s = LocalS.current
+    val classicBar = (DOCKS.firstOrNull { it.id == s.navDock && it.unlocked(s) }?.id ?: "pill") == "bar"
+    BackHandler(enabled = vm.dockCoach) { /* the coach ends on a successful switch, not on Back */ }
+    Box(
+        Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.55f)).pointerInput(Unit) {
+            awaitPointerEventScope { while (true) { awaitPointerEvent().changes.forEach { it.consume() } } }
+        },
+    )
+    val bob by rememberInfiniteTransition(label = "coachBob").animateFloat(
+        0f, 1f,
+        infiniteRepeatable(tween(760, easing = androidx.compose.animation.core.LinearEasing), RepeatMode.Reverse),
+        label = "coachBobValue",
+    )
+    Column(
+        Modifier.align(if (top) Alignment.TopCenter else Alignment.BottomCenter)
+            .padding(bottom = if (top) 0.dp else 96.dp, top = if (top) 96.dp else 0.dp)
+            .offset { androidx.compose.ui.unit.IntOffset(0, ((if (top) 1 else -1) * (18 + 14 * bob).dp.toPx()).toInt()) }
+            .padding(horizontal = 32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Icon(
+            if (classicBar) Sym.ArrowBack else Sym.ArrowUpward, null,
+            Modifier.size(44.dp),
+            tint = cs.onPrimary,
+        )
+        Surface(shape = RoundedCornerShape(20.dp), color = cs.primary, contentColor = cs.onPrimary) {
+            Text(
+                stringResource(if (classicBar) R.string.root_dock_coach_swipe_bar else R.string.root_dock_coach_swipe_pill),
+                Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                style = MaterialTheme.typography.titleSmall,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            )
+        }
+        Text(
+            stringResource(R.string.root_dock_coach_hint),
+            style = MaterialTheme.typography.bodySmall,
+            color = Color.White.copy(alpha = .85f),
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+        )
+    }
+}
 /** The dock in the style picked in Settings (see [DOCKS]); every style slides away while scrolling down. A locked style falls back to the pill.
  *  Supports Dock 1 <-> Dock 2 switching: swipe up on pill docks (stacked deck animation), swipe left on full-screen classic bar. */
 @Composable
@@ -476,7 +528,9 @@ fun Header(vm: MainViewModel) {
         // The pill carries the shield on store tabs; the Dev tab has no pill, so it sits here. The megaphone, when there is news, lives here too.
         if (vm.tab == Tab.ABOUT) ShieldButton(vm)
         else AnnouncementButton(vm)
-        val queueCount = d.activeDownloads.size + d.readyToInstall.size + vm.updates.size
+        // Updates already downloading or waiting to install are counted by those two sets; adding vm.updates.size counted them twice.
+        val pendingUpdates = vm.updates.count { it.id !in d.activeDownloads && it.id !in d.readyToInstall }
+        val queueCount = d.activeDownloads.size + d.readyToInstall.size + pendingUpdates
         IconButton({ vm.openSettings() }) {
             BadgedBox({
                 when {
@@ -530,23 +584,28 @@ private fun SearchPill(vm: MainViewModel, scope: String) {
     // Read through LocalD: vm.tabState is a plain StateFlow read, invisible to Compose, so this skippable pill never saw the typed text.
     val q = when { lib -> vm.libraryQuery; orbit -> vm.orbitQuery; shizu -> vm.shizuQuery; magisk -> vm.magiskQuery; else -> LocalD.current.tab(vm.tab.key()).query }
     val set: (String) -> Unit = { when { lib -> vm.libraryQuery = it; orbit -> vm.orbitQuery = it; shizu -> vm.shizuQuery = it; magisk -> vm.magiskQuery = it; else -> vm.search(it) } }
+    // The field keeps its own text so typing never waits on the store's state: writing the query into the persisted state
+    // recomposes the whole catalog, and doing that per keystroke made the box lag behind the keyboard and drop letters.
+    var typed by remember { mutableStateOf(q) }
+    LaunchedEffect(q) { if (q != typed) typed = q }
+    LaunchedEffect(typed) { if (typed != q) { kotlinx.coroutines.delay(120); set(typed) } }
     // Capped so the pill keeps a search bar's proportions on tablets and TVs instead of running across the whole store
     Row(Modifier.fillMaxWidth().widthIn(max = 680.dp).height(52.dp).clip(Pill).background(cs.surfaceContainerHigh).padding(start = 6.dp, end = 2.dp), verticalAlignment = Alignment.CenterVertically) {
         Logo(vm)
         var searchFocused by remember { mutableStateOf(false) }
-        BasicTextField(q, set, Modifier.weight(1f).onFocusChanged { st ->
+        BasicTextField(typed, { typed = it }, Modifier.weight(1f).onFocusChanged { st ->
             if (st.isFocused && !searchFocused) vm.sound(com.orion.store.platform.SoundEvent.SEARCH_ACTIVATE)
             searchFocused = st.isFocused
         }.padding(horizontal = 12.dp), singleLine = true,
             textStyle = MaterialTheme.typography.bodyLarge.copy(color = cs.onSurface), cursorBrush = SolidColor(cs.primary),
             decorationBox = { field ->
                 Box(contentAlignment = Alignment.CenterStart) {
-                    if (q.isEmpty()) Text(when { lib -> stringResource(R.string.root_search_my_apps); orbit -> stringResource(R.string.root_search_orbit); shizu -> stringResource(R.string.root_search_relay); magisk -> stringResource(R.string.root_search_magisk); else -> stringResource(R.string.root_search, scope) }, style = MaterialTheme.typography.bodyLarge, color = cs.onSurfaceVariant, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                    if (typed.isEmpty()) Text(when { lib -> stringResource(R.string.root_search_my_apps); orbit -> stringResource(R.string.root_search_orbit); shizu -> stringResource(R.string.root_search_relay); magisk -> stringResource(R.string.root_search_magisk); else -> stringResource(R.string.root_search, scope) }, style = MaterialTheme.typography.bodyLarge, color = cs.onSurfaceVariant, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                     field()
                 }
             })
-        AnimatedContent(q.isNotEmpty(), label = "trail") { typing ->
-            if (typing) IconButton({ set("") }) { Icon(Sym.Close, stringResource(R.string.guide_clear_search)) }
+        AnimatedContent(typed.isNotEmpty(), label = "trail") { typing ->
+            if (typing) IconButton({ typed = ""; set("") }) { Icon(Sym.Close, stringResource(R.string.guide_clear_search)) }
             else ShieldButton(vm)
         }
     }
@@ -634,6 +693,9 @@ private fun Overlays(vm: MainViewModel) {
     }
     AnimatedVisibility(Overlay.GUIDE in vm.overlays, enter = slideInVertically { it / 4 } + fadeIn(), exit = slideOutVertically { it / 4 } + fadeOut()) {
         Surface(Modifier.fillMaxSize().trapFocus(), color = MaterialTheme.colorScheme.surface) { KnowOrionScreen(vm) { vm.close(Overlay.GUIDE) } }
+    }
+    AnimatedVisibility(Overlay.WRAPPED in vm.overlays, enter = slideInVertically { it / 5 } + fadeIn(), exit = slideOutVertically { it / 5 } + fadeOut()) {
+        Surface(Modifier.fillMaxSize().trapFocus(), color = MaterialTheme.colorScheme.surface) { WrappedScreen(vm) }
     }
     fun o(x: Overlay) = x in vm.overlays
     if (o(Overlay.RELEASE_NOTES)) ReleaseNotesSheet(vm) { vm.close(Overlay.RELEASE_NOTES) }

@@ -84,11 +84,13 @@ fun MyAppsTab(vm: MainViewModel, padding: PaddingValues) {
     val scope = rememberCoroutineScope()
     val query = vm.libraryQuery
     var unmanagedOpen by rememberSaveable { mutableStateOf(false) }
-    val updateIds = vm.updates.map { it.id }.toSet()
-    val rows = remember(d, s, updateIds) { buildMyAppsRows(vm.allApps(), s, d, updateIds) }
+    val updateIds = remember(vm.updates) { vm.updates.map { it.id }.toSet() }
+    // The Relay catalog is part of My Apps too: a Relay-only install belongs here, and an app the catalog also carries
+    // keeps one row with the Relay icon and category instead of two competing entries.
+    val rows = remember(d, s, updateIds, vm.shizuCache, vm.shizuDetailVersion, vm.relayPrepared) { buildMyAppsRows(vm.myAppsUniverse(), s, d, updateIds) }
     val hiddenAppsList = remember(s.hiddenApps, d.apps, vm.lookup) { s.hiddenApps.sorted().mapNotNull { id -> vm.findAnyApp(id) } }
-    val pending = rows.filter { it.hasUpdate && it.status != "downloading" }
-    val visible = rows.filter { it.matches(pageFilter) && it.matchesQuery(query) }
+    val pending = remember(rows) { rows.filter { it.hasUpdate && it.status != "downloading" } }
+    val visible = remember(rows, pageFilter, query) { rows.filter { it.matches(pageFilter) && it.matchesQuery(query) } }
     val queue = d.activeDownloads.size + d.readyToInstall.size
     val cs = MaterialTheme.colorScheme
     // Long-press an installed app to start picking, tap more to add them, then uninstall them together
@@ -162,7 +164,7 @@ fun MyAppsTab(vm: MainViewModel, padding: PaddingValues) {
             Box(Modifier.fillMaxSize()) {
                 LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(bottom = padding.calculateBottomPadding())) {
                     if (filter == MyAppsFilter.UPDATES && pending.isNotEmpty()) item {
-                        CtaButton(stringResource(R.string.myapps_update_all, pending.size), { vm.haptic(H.MEDIUM); pending.forEach { vm.download(it.app) } }, Modifier.padding(horizontal = 16.dp, vertical = 4.dp), Sym.SystemUpdate)
+                        CtaButton(stringResource(R.string.myapps_update_all, pending.size), { vm.updateAllNow(pending.map { it.app }) }, Modifier.padding(horizontal = 16.dp, vertical = 4.dp), Sym.SystemUpdate)
                     }
                     if (vm.loading) item("loading") { StoreSkeleton(false) }
                     else if (shown.isEmpty()) item {
