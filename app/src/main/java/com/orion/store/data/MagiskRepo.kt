@@ -79,7 +79,7 @@ data class MagiskModule(
     fun toVersionOptions(): List<VersionOption> {
         val opts = versions.filter { it.zipUrl.isNotBlank() }.map { v ->
             val tsSec = v.timestamp.toLong().let { if (it > 10_000_000_000L) it / 1000L else it }
-            val date = if (tsSec > 0L) java.time.Instant.ofEpochSecond(tsSec).toString().take(10) else ""
+            val date = if (tsSec > 0L) IsoTime.isoDateFromEpochSeconds(tsSec) else ""
             val fileName = v.zipUrl.substringBefore('?').substringAfterLast('/').ifBlank { "$id-${v.version}.zip" }
             VersionOption(
                 type = "Stable",
@@ -92,7 +92,7 @@ data class MagiskModule(
         if (opts.isNotEmpty()) return opts
         if (latestZipUrl.isBlank()) return emptyList()
         val fileName = latestZipUrl.substringBefore('?').substringAfterLast('/').ifBlank { "$id.zip" }
-        val date = if (timestamp > 0L) java.time.Instant.ofEpochSecond(if (timestamp > 10_000_000_000L) timestamp / 1000L else timestamp).toString().take(10) else ""
+        val date = if (timestamp > 0L) IsoTime.isoDateFromEpochSeconds(if (timestamp > 10_000_000_000L) timestamp / 1000L else timestamp) else ""
         return listOf(VersionOption("Stable", version.ifBlank { "Latest" }, date, listOf(AppVariant("universal", latestZipUrl, size, fileName)), version))
     }
 
@@ -163,6 +163,40 @@ data class InstalledMagiskModule(
     val versionCode: Long,
     val disabled: Boolean = false,
 )
+
+enum class MagiskCompat { COMPATIBLE, UNKNOWN, UNSUPPORTED }
+
+data class MagiskCompatInfo(
+    val status: MagiskCompat,
+    val reasonKey: String,
+    val minApi: Int? = null,
+    val maxApi: Int? = null,
+)
+
+private val TV_COMPAT_HINTS = listOf("android tv", "google tv", "leanback", "tv launcher", "atv", "fire tv", "shield tv")
+private val TV_UNSUPPORTED_HINTS = listOf(
+    "not for tv", "no tv", "unsupported on tv", "android tv not supported",
+    "phone only", "phones only", "fingerprint", "telephony", "dialer", "always on display", "touchscreen only",
+)
+
+/** Evaluates Magisk module compatibility for the current Android SDK and TV/custom ROM form factor. */
+fun magiskCompatibility(module: MagiskModule, sdk: Int, isTv: Boolean): MagiskCompatInfo {
+    val minApi = module.minApi?.takeIf { it > 0 }
+    val maxApi = module.maxApi?.takeIf { it > 0 }
+    if (minApi != null && sdk < minApi) return MagiskCompatInfo(MagiskCompat.UNSUPPORTED, "min_api", minApi, maxApi)
+    if (maxApi != null && sdk > maxApi) return MagiskCompatInfo(MagiskCompat.UNSUPPORTED, "max_api", minApi, maxApi)
+    val text = "${module.id} ${module.name} ${module.description}".lowercase()
+    if (isTv) {
+        if (TV_UNSUPPORTED_HINTS.any { it in text }) return MagiskCompatInfo(MagiskCompat.UNSUPPORTED, "tv_unsupported", minApi, maxApi)
+        if (TV_COMPAT_HINTS.any { it in text }) return MagiskCompatInfo(MagiskCompat.COMPATIBLE, "tv_compatible", minApi, maxApi)
+        return MagiskCompatInfo(MagiskCompat.UNKNOWN, "tv_unknown", minApi, maxApi)
+    }
+    return if (minApi != null || maxApi != null) {
+        MagiskCompatInfo(MagiskCompat.COMPATIBLE, "api_compatible", minApi, maxApi)
+    } else {
+        MagiskCompatInfo(MagiskCompat.UNKNOWN, "no_api_info", null, null)
+    }
+}
 
 enum class MagiskSort(val label: String, @StringRes val labelRes: Int) {
     RECENT("Recently Updated", R.string.sort_recently_updated),

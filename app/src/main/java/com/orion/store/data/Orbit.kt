@@ -27,6 +27,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.URI
+import java.net.URLDecoder
 import java.net.URLEncoder
 
 /** An app the user keeps in Orbit: tracked straight from its source (a repo, F-Droid, IzzyOnDroid, a web page or an APK link),
@@ -120,7 +121,15 @@ object Orbit {
     private val ZIP = Regex("""\.zip$""", RegexOption.IGNORE_CASE)
     private val JOB = Regex("""https?://[^/\s]+(?:/[^/\s]+)*/job/[^/\s]+""", RegexOption.IGNORE_CASE)
 
-    fun sourceOf(url: String): OrbitSource {
+    /** Every card, filter and store item asks for the source of the same few links. */
+    private val sources = java.util.concurrent.ConcurrentHashMap<String, OrbitSource>()
+
+    fun sourceOf(url: String): OrbitSource = sources[url] ?: readSource(url).also {
+        if (sources.size > 1024) sources.clear()
+        sources[url] = it
+    }
+
+    private fun readSource(url: String): OrbitSource {
         val u = url.trim().lowercase(); val host = runCatching { URI(url.trim()).host.orEmpty().lowercase() }.getOrDefault("")
         return when {
             FDROID.containsMatchIn(u) -> OrbitSource.FDROID
@@ -166,10 +175,22 @@ object Orbit {
     /** The store page opens the AppGallery app. */
     fun appGalleryDownload(url: String) = appGalleryId(url)?.let { "https://appgallery.huawei.com/app/$it" }
 
-    fun idFor(url: String): String {
+    fun idFor(url: String, key: String = ""): String {
         appGalleryId(url)?.let { return PREFIX + "appgallery/" + it.lowercase() }
-        return PREFIX + url.trim().lowercase().removePrefix("https://").removePrefix("http://").removePrefix("www.").trimEnd('/').removeSuffix(".git")
+        val base = PREFIX + url.trim().lowercase().removePrefix("https://").removePrefix("http://").removePrefix("www.").trimEnd('/').removeSuffix(".git")
             .replace(Regex("[^a-z0-9._/-]"), "").take(120)
+        // One repo can hold several Obtainium apps: the key tells them apart while the same key always gives the same id.
+        return if (key.isBlank()) base else "$base~" + Integer.toHexString(key.lowercase().trim().hashCode())
+    }
+
+    /** Whether two entries describe the same app. Entries created before one repo could hold several apps keep the URL-only
+     *  id, so matching by id alone would let a re-import add a duplicate or overwrite an existing app instead. */
+    fun sameEntry(a: OrbitApp, b: OrbitApp): Boolean {
+        if (a.id == b.id) return true
+        if (a.url.trim().trimEnd('/') != b.url.trim().trimEnd('/')) return false
+        if (normalizePackageName(a.packageName) != normalizePackageName(b.packageName)) return false
+        if (a.apkFilter != b.apkFilter || a.versionRegex != b.versionRegex || a.releaseFilter != b.releaseFilter) return false
+        return a.name.isBlank() || b.name.isBlank() || a.name.equals(b.name, ignoreCase = true)
     }
 
     private fun bearer(token: String) = token.trim().takeIf { it.isNotEmpty() }?.let { mapOf("Authorization" to "Bearer $it") }.orEmpty()
@@ -387,7 +408,8 @@ object Orbit {
         OrbitSource.APTOIDE -> aptoide(o.url)
         OrbitSource.SOURCEFORGE -> sourceforge(o.url)
         OrbitSource.ITCH -> itch(o.url)
-        OrbitSource.FARSROID, OrbitSource.LITEAPKS, OrbitSource.APK4FREE, OrbitSource.COOLAPK -> page(o.url)
+        OrbitSource.LITEAPKS -> liteapks(o.url)
+        OrbitSource.FARSROID, OrbitSource.APK4FREE, OrbitSource.COOLAPK -> page(o.url)
         OrbitSource.SOURCEHUT -> sourcehut(o.url)
         OrbitSource.JENKINS -> jenkins(o.url)
         OrbitSource.TELEGRAM -> telegram(o.url)
@@ -461,8 +483,8 @@ object Orbit {
                 val pageCond = runCatching {
                     GitlabPace.textConditional(filesUrl, etag = cachedPage?.first, extra = headers)
                 }.getOrNull() ?: break
-                val pageMap = if (pageCond.notModified && cachedPage != null) {
-                    cachedPage.second
+                val pageInfo = if (pageCond.notModified && cachedPage != null) {
+                    cachedPage.second.size to cachedPage.second
                 } else {
                     val arr = runCatching { json.parseToJsonElement(pageCond.body) as? JsonArray }.getOrNull() ?: break
                     val decoded = LinkedHashMap<String, Pair<Long?, String>>(arr.size)
@@ -472,16 +494,24 @@ object Orbit {
                         if (fn.isEmpty()) continue
                         val sz = (fo["size"] as? JsonPrimitive)?.longOrNull?.takeIf { it > 0L }
                         val created = fo.str("created_at")
-                        decoded[fn] = sz to created
+                        val prev = decoded[fn]
+                        if (prev == null || CatalogProcessor.maxIsoDate(prev.second, created) == created) {
+                            decoded[fn] = (sz ?: prev?.first) to created
+                        }
                     }
                     gitlabPkgFilesCache[pageKey] = pageCond.etag to decoded
-                    decoded
+                    arr.size to decoded
                 }
-                pageMap.forEach { (fn, meta) ->
-                    fileMetaByName[fn] = meta
-                    fileMetaByName[fn.lowercase()] = meta
+                pageInfo.second.forEach { (fn, meta) ->
+                    val prev = fileMetaByName[fn]
+                    val bestDate = CatalogProcessor.maxIsoDate(prev?.second, meta.second)
+                    if (prev == null || bestDate == meta.second) {
+                        val best = (meta.first ?: prev?.first) to bestDate
+                        fileMetaByName[fn] = best
+                        fileMetaByName[fn.lowercase()] = best
+                    }
                 }
-                if (pageMap.size < 100) break
+                if (pageInfo.first < 100) break
             }
         }
         if (fileMetaByName.isEmpty()) return baseReleases
@@ -569,7 +599,7 @@ object Orbit {
         }.getOrDefault("" to null)
         val len = headLen ?: runCatching { Net.length(url) }.getOrNull()
         val file = url.substringBefore('?').substringAfterLast('/')
-        val ver = CatalogProcessor.extractVersion(file) ?: mod.let { m -> runCatching { java.time.ZonedDateTime.parse(m, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toLocalDate().toString().replace('-', '.') }.getOrNull() }
+        val ver = CatalogProcessor.extractVersion(file) ?: IsoTime.rfc1123Dotted(mod)
             ?: mod.filter(Char::isLetterOrDigit).take(10).ifEmpty { "latest" }
         CatalogProcessor.Release(ver, file, false, "", listOf(Triple(file, url, len)))
     }
@@ -1076,6 +1106,64 @@ object Orbit {
         Regex("""(?:package_name|packageName)["'\s:=]+([A-Za-z][\w]*(?:\.[A-Za-z0-9_]+)+)""").find(html)?.groupValues?.get(1)
     }.getOrNull()
 
+    /** LiteAPKs: the page is rendered by script, so the listing comes from the site's JSON API (post by slug, then its versions).
+     *  Only the newest version is listed. Each file link carries the page address after a `#`: the downloader sends it as the Referer
+     *  and [prepareDownload] signs the link, both of which the file host asks for. */
+    private suspend fun liteapks(url: String): List<CatalogProcessor.Release> {
+        val page = url.trim().substringBefore('#').substringBefore('?').trimEnd('/')
+        val uri = runCatching { URI(page) }.getOrNull() ?: return emptyList()
+        val origin = "${uri.scheme}://${uri.host}"
+        val slug = uri.path.orEmpty().trim('/').substringAfterLast('/').substringBefore('.')
+        if (slug.isEmpty()) return emptyList()
+        val head = mapOf("Referer" to page)
+        val posts = json.parseToJsonElement(Net.text("$origin/wp-json/wp/v2/posts?slug=$slug", head, c = Net.browser)) as? JsonArray ?: return emptyList()
+        val id = ((posts.firstOrNull() as? JsonObject)?.get("id") as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() } ?: return emptyList()
+        val root = json.parseToJsonElement(Net.text("$origin/wp-json/v2/posts/$id", head, c = Net.browser)) as? JsonObject ?: return emptyList()
+        val versions = (root["data"] as? JsonObject)?.get("versions") as? JsonArray ?: return emptyList()
+        val picked = versions.mapNotNull { el ->
+            val v = el as? JsonObject ?: return@mapNotNull null
+            val dls = (v["version_downloads"] as? JsonArray).orEmpty().mapNotNull { dEl ->
+                val obj = dEl as? JsonObject ?: return@mapNotNull null
+                val link = obj.str("version_download_link").ifEmpty { return@mapNotNull null }
+                val rawName = obj.str("version_download_name").ifEmpty {
+                    runCatching { URLDecoder.decode(link.substringBefore('?').trimEnd('/').substringAfterLast('/').replace("+", "%2B"), "UTF-8") }.getOrDefault(link)
+                }
+                val fileName = liteApksFileName(rawName, link)
+                Triple(fileName, "$link#$page", null as Long?)
+            }
+            if (dls.isEmpty()) null else v to dls
+        }.firstOrNull() ?: return emptyList()
+        val (first, files) = picked
+        val ver = first.str("version").ifEmpty { return emptyList() }
+        return listOf(CatalogProcessor.Release(CatalogProcessor.extractVersion(ver) ?: ver, ver, false, "", files))
+    }
+
+    internal fun liteApksFileName(rawName: String, link: String): String {
+        val base = rawName.trim().ifEmpty { "app.apk" }
+        val lower = base.lowercase()
+        return if (lower.endsWith(".apk") || lower.endsWith(".apks") || lower.endsWith(".xapk") || lower.endsWith(".apkm") || ".apk" in link.lowercase()) base else "$base.apk"
+    }
+
+    private fun base64(input: String): String {
+        val abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        val b = input.toByteArray(Charsets.UTF_8); val out = StringBuilder()
+        var i = 0
+        while (i < b.size) {
+            val n = ((b[i].toInt() and 0xff) shl 16) or ((if (i + 1 < b.size) b[i + 1].toInt() and 0xff else 0) shl 8) or (if (i + 2 < b.size) b[i + 2].toInt() and 0xff else 0)
+            out.append(abc[(n shr 18) and 63]).append(abc[(n shr 12) and 63])
+            out.append(if (i + 1 < b.size) abc[(n shr 6) and 63] else '=').append(if (i + 2 < b.size) abc[n and 63] else '=')
+            i += 3
+        }
+        return out.toString()
+    }
+
+    /** A LiteAPKs file link with the time-limited token the host asks for: the Unix time three hours from now, in base64 twice.
+     *  The `#page` part stays at the end (it is the Referer, not part of the request). */
+    fun liteApksSigned(url: String, nowSec: Long = System.currentTimeMillis() / 1000): String {
+        val token = base64(base64((nowSec + 3 * 3600).toString())).replace("=", "%3D")
+        return if ('#' in url) "${url.substringBefore('#')}?token=$token#${url.substringAfter('#')}" else "$url?token=$token"
+    }
+
     private suspend fun aptoide(url: String): List<CatalogProcessor.Release> {
         val html = Net.text(url, c = Net.browser)
         val id = Regex(""""app"\s*:\s*\{\s*"id"\s*:\s*(\d+)""").find(html)?.groupValues?.get(1) ?: return emptyList()
@@ -1318,7 +1406,9 @@ object Orbit {
         val path = url.substringBefore('?').lowercase()
         val host = runCatching { URI(url).host.orEmpty().lowercase() }.getOrDefault("")
         val file = path.substringAfterLast('/')
+        val referer = url.substringAfter('#', "")
         return when {
+            referer.isNotEmpty() && runCatching { URI(referer).host.orEmpty().lowercase().endsWith("liteapks.com") }.getOrDefault(false) -> liteApksSigned(url)
             host == "magisk-modules-alt-repo.github.io" -> if (Net.alive(url, timeoutMs = 3500)) url else MagiskRepo.fallbackZipUrl(url)
             host.endsWith("uptodown.com") && !pkgFile(file) && "/download/" in path -> uptodownReal(url)
             host.endsWith("itch.io") && "/file/" in path && !pkgFile(file) -> itchReal(url)
@@ -1457,7 +1547,7 @@ object Orbit {
         val metrolist = "metrolist" in "$urlL $nameL $authorL"
         return when {
             revanced -> "Orbit can't maintain ReVanced apps. Follow Morphe instead."
-            metrolist -> "Orbit can't maintain Metrolist. Follow ArchiveTune or BiTChord instead."
+            metrolist -> "Orion does not want Metrolist to be added on Orion."
             else -> null
         }
     }
@@ -1563,23 +1653,55 @@ object Orbit {
         val vLatest = flag("verifyLatestTag") || flag("verifyLatestVersion")
         val resolvedIcon = listOf(icon, o.str("icon"), o.str("iconUrl"), x("icon"), x("iconUrl")).firstOrNull { it.startsWith("http", ignoreCase = true) }.orEmpty()
         val resolvedAbout = listOf(about, o.str("about"), o.str("description"), x("about"), x("description")).firstOrNull { it.isNotBlank() }.orEmpty()
-        return OrbitApp(idFor(url), url, name = o.str("name").ifBlank { x("appName") }, author = o.str("author").ifBlank { x("appAuthor") },
+        // One repo can hold several Obtainium entries (one per app or per file filter). Those need different Orbit ids, or adding
+        // the second link replaces/ignores the first. A plain repo link keeps the old URL-only id.
+        val pkgId = id.takeIf { '.' in it && ' ' !in it }
+        val displayName = o.str("name").ifBlank { x("appName") }
+        val identity = buildList {
+            if (pkgId != null) add(pkgId)
+            else if (displayName.isNotBlank()) add(displayName)
+            addAll(listOf(x("apkFilterRegEx"), x("versionExtractionRegEx"), relFilter, x("filterReleaseTitlesByRegEx")).filter { it.isNotBlank() })
+        }
+        val appId = if (identity.isEmpty()) idFor(url) else idFor(url, identity.joinToString("|"))
+        return OrbitApp(appId, url, name = displayName, author = o.str("author").ifBlank { x("appAuthor") },
             icon = resolvedIcon, about = resolvedAbout, packageName = id.takeIf { '.' in it && ' ' !in it },
             apkFilter = x("apkFilterRegEx"), includePre = x("includePrereleases") == "true", versionRegex = x("versionExtractionRegEx"),
             releaseFilter = relFilter, verifyLatestTag = vLatest, tags = tags, addedAt = now,
             trackOnly = flag("trackOnly"), minAgeDays = age)
     }
 
-    /** Whatever the user brings: an Obtainium export file, a JSON list, one app, or obtainium://app/ and directory redirect links. */
+    private val ADD_LINK = Regex("""obtainium(?:://|%3A%2F%2F)add(?:/|%2F)(\S+)""", RegexOption.IGNORE_CASE)
+
+    /** The source page inside an obtainium://add/ link, which carries a plain link instead of an app's JSON (#418). It can be
+     *  URL-encoded, sit in the directory's redirect link, or have lost a slash on the way ("https:/github.com/..."). */
+    private fun addLinkUrl(line: String): String? {
+        val raw = ADD_LINK.find(line)?.groupValues?.get(1) ?: return null
+        val url = if (Regex("^https?%3A", RegexOption.IGNORE_CASE).containsMatchIn(raw)) {
+            runCatching { URLDecoder.decode(raw.replace("+", "%2B"), "UTF-8") }.getOrNull() ?: return null
+        } else raw
+        val m = Regex("^(https?):/+(.+)$", RegexOption.IGNORE_CASE).find(url) ?: return null
+        return "${m.groupValues[1].lowercase()}://${m.groupValues[2]}"
+    }
+
+    /** Whatever the user brings: an Obtainium export file, a JSON list, one app, plain links, or obtainium://app/, obtainium://add/
+     *  and directory redirect links. */
     fun parseImport(text: String, now: Long): List<OrbitApp> {
         val t = text.trim()
+        // If wrapped in a redirect link like https://apps.obtainium.imranr.dev/redirect?r=..., decode r first so encoded obtainium://app/ links work too (#418).
+        val candidate = Regex("""[?&]r=([^&\s]+)""", RegexOption.IGNORE_CASE).find(t)?.groupValues?.get(1)?.let { encR ->
+            val decoded = runCatching { URLDecoder.decode(encR.replace("+", "%2B"), "UTF-8") }.getOrNull()
+            if (decoded != null && "obtainium://app/" in decoded.lowercase()) decoded else t
+        } ?: t
         // The JSON rides URL-encoded after obtainium://app/ (alone, or inside the directory's redirect link); names can hold spaces once decoded
-        val link = t.indexOf("obtainium://app/").takeIf { it >= 0 }?.let { i ->
-            runCatching { java.net.URLDecoder.decode(t.substring(i + 16).substringBefore(' ').substringBefore('\n').replace("+", "%2B"), "UTF-8") }.getOrNull()
-                ?.let { d -> d.substring(0, d.lastIndexOf('}') + 1).takeIf { it.startsWith("{") } }
+        val link = candidate.indexOf("obtainium://app/", ignoreCase = true).takeIf { it >= 0 }?.let { i ->
+            val raw = candidate.substring(i + 16).substringBefore(' ').substringBefore('\n')
+            val decoded = if (raw.startsWith("{")) raw else runCatching { URLDecoder.decode(raw.replace("+", "%2B"), "UTF-8") }.getOrNull()
+            decoded?.let { d -> d.substring(0, d.lastIndexOf('}') + 1).takeIf { it.startsWith("{") } }
         }
         if (link != null) return listOfNotNull(runCatching { json.parseToJsonElement(link) as JsonObject }.getOrNull()?.let { fromObtainium(it, now) })
-        val root = runCatching { json.parseToJsonElement(t) }.getOrNull() ?: return t.lines().map { it.trim() }.filter { it.startsWith("http") }.map { OrbitApp(idFor(it), it, addedAt = now) }
+        val root = runCatching { json.parseToJsonElement(t) }.getOrNull() ?: return t.lines().map { it.trim() }
+            .mapNotNull { addLinkUrl(it) ?: it.takeIf { l -> l.startsWith("http://", true) || l.startsWith("https://", true) } }
+            .map { OrbitApp(idFor(it), it, addedAt = now) }
         val arr = when (root) { is JsonArray -> root; is JsonObject -> (root["apps"] as? JsonArray) ?: JsonArray(listOf(root)); else -> JsonArray(emptyList()) }
         return arr.mapNotNull { (it as? JsonObject)?.let { o -> fromObtainium(o, now) } }.distinctBy { it.id }
     }
@@ -1911,15 +2033,30 @@ object Orbit {
             downloads = app.downloadCount ?: 0L,
         )
     }
+
+    /** [entry], made from the catalog's [app], narrowed to the flavor that is on the phone: the file whose size matches the
+     *  installed one, else the one the catalog itself would install. */
+    fun keepFlavor(entry: OrbitApp, app: AppItem, stream: String, build: InstalledBuild?, installedSize: Long, s: Settings, deviceArch: String, abis: List<String>): OrbitApp {
+        val size = build?.apkSize?.takeIf { it > 0L } ?: installedSize
+        val bySize = if (size <= 0L || !build?.variantKey.isNullOrEmpty()) null else app.availableVersions.firstNotNullOfOrNull { o -> o.variants.firstOrNull { it.size == size }?.let { o to it } }
+        val (option, picked) = bySize ?: resolveTargetVariant(app, stream, build?.variantKey, s, deviceArch, abis).let { (it.option ?: return entry) to (it.variant ?: return entry) }
+        val filter = flavorFilter(entry.apkFilter, picked, option.variants.filter(::isInstallableVariant))
+        if (filter == entry.apkFilter) return entry
+        val rx = Regex(filter, RegexOption.IGNORE_CASE)
+        // The versions carried over from the catalog follow the new filter right away, not only after the first check
+        return entry.copy(apkFilter = filter, versions = entry.versions.mapNotNull { v ->
+            val (keep, rest) = v.variants.partition { rx.containsMatchIn(it.name) }
+            if (keep.isEmpty()) null else v.copy(variants = keep, secondaryVariants = rest + v.secondaryVariants)
+        })
+    }
 }
 
 /** Whole days since a release date of the form yyyy-MM-dd. Null when the source gave no date. */
 fun VersionOption.ageDays(now: Long): Int? {
     val d = date.take(10)
     if (d.length < 10 || d[4] != '-') return null
-    val published = runCatching { java.time.LocalDate.parse(d) }.getOrNull() ?: return null
-    val today = java.time.Instant.ofEpochMilli(now).atZone(java.time.ZoneOffset.UTC).toLocalDate()
-    return java.time.temporal.ChronoUnit.DAYS.between(published, today).toInt()
+    return IsoTime.daysSince(d, now)
+
 }
 
 /** Releases old enough to offer. A missing date is offered, because there is nothing to wait on. */
@@ -1952,6 +2089,59 @@ fun OrbitApp.toItem(minDays: Int = 0, stream: String = "Stable", now: Long = Sys
         tags = if (trackOnly) listOf(ORBIT_TAG, TRACK_ONLY_TAG) else listOf(ORBIT_TAG), platform = Platform.ANDROID,
         size = v0?.size?.let(CatalogProcessor::formatSize) ?: "Varies", author = author.ifBlank { src.label }, screenshots = screenshots,
         downloadCount = downloads.takeIf { it > 0 })
+}
+
+/** This entry with what a check of its source found in [f]. Everything the user set or edited stays. Null when the entry was
+ *  pointed at another source or given other filters since the check began: [f] then answers an old question. */
+fun OrbitApp.withCheck(f: OrbitApp): OrbitApp? {
+    if (url != f.url || apkFilter != f.apkFilter || versionRegex != f.versionRegex || releaseFilter != f.releaseFilter ||
+        includePre != f.includePre || verifyLatestTag != f.verifyLatestTag || token != f.token) return null
+    return copy(
+        name = name.ifBlank { f.name },
+        author = author.ifBlank { f.author },
+        icon = icon.ifBlank { f.icon },
+        about = about.ifBlank { f.about },
+        packageName = packageName ?: f.packageName,
+        screenshots = screenshots.ifEmpty { f.screenshots },
+        versions = f.versions,
+        downloads = maxOf(downloads, f.downloads),
+        checkedAt = f.checkedAt,
+        error = f.error,
+    )
+}
+
+/** The Orbit list as store items. */
+class OrbitItems(val source: List<OrbitApp>, val list: List<AppItem>) {
+    val byId: Map<String, AppItem> = list.associateBy { it.id }
+}
+
+/** Keeps the store item of every Orbit entry, so a change to one entry builds one item instead of all of them, and a change
+ *  that does not touch any entry (a download starting, an app being installed) builds none. Safe to use from any thread. */
+class OrbitItemCache {
+    /** Everything [toItem] reads besides the entry itself. [day] only counts while a release has to reach a minimum age. */
+    private data class Basis(val minDays: Int, val stream: String, val allowPre: Boolean, val day: Long)
+    private class Built(val from: OrbitApp, val basis: Basis, val item: AppItem)
+
+    private val built = java.util.concurrent.ConcurrentHashMap<String, Built>()
+    @Volatile private var last = OrbitItems(emptyList(), emptyList())
+
+    fun item(o: OrbitApp, s: Settings, now: Long = System.currentTimeMillis()): AppItem {
+        val minDays = s.daysFor(o)
+        val basis = Basis(minDays, s.orbitStreamOf(o), o.includePre || s.orbitIncludePre, if (minDays > 0) now / 86_400_000L else 0L)
+        built[o.id]?.let { if (it.from === o && it.basis == basis) return it.item }
+        return o.toItem(minDays, basis.stream, now, basis.allowPre).also { built[o.id] = Built(o, basis, it) }
+    }
+
+    /** Returns the same object as last time when nothing changed, so screens that remember it have nothing to redo. */
+    fun items(orbit: List<OrbitApp>, s: Settings, now: Long = System.currentTimeMillis()): OrbitItems {
+        val list = orbit.map { item(it, s, now) }
+        val prev = last
+        if (prev.source === orbit && prev.list.size == list.size && list.indices.all { prev.list[it] === list[it] }) return prev
+        val next = OrbitItems(orbit, list)
+        if (built.size > next.byId.size) built.keys.retainAll(next.byId.keys)
+        last = next
+        return next
+    }
 }
 
 const val ORBIT_TAG = "Orbit"

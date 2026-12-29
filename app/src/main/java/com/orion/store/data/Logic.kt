@@ -26,8 +26,9 @@ fun sha256Hex(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").d
 private val PAREN_BRACKET_NOISE = Regex("""\([^)]*\)|\[[^\]]*]""")
 private val PKG_EXT_SUFFIX = Regex("""\.(?:apk[sm]?|xapk)$""", RegexOption.IGNORE_CASE)
 private val SIMPLE_REV_R = Regex("""^r(\d+)$""", RegexOption.IGNORE_CASE)
-private val LEADING_VERSION_PREFIX = Regex("""^(?:(?:[a-z0-9._-]+[-_. ])?(?:v|ver|version|rel|release)[-_. ]*)(?=\d)""", RegexOption.IGNORE_CASE)
-private val LEADING_SLUG_V_PREFIX = Regex("""^[a-z0-9._-]+[-_. ]+v(?=\d)""", RegexOption.IGNORE_CASE)
+private val LEADING_VERSION_PREFIX = Regex("""^(?:(?:[a-z0-9._-]+?[-_. ])?(?:v(?!\d+a(?![a-z0-9]))|ver|version|rel|release)[-_. ]*)(?=\d)""", RegexOption.IGNORE_CASE)
+private val LEADING_SLUG_V_PREFIX = Regex("""^[a-z0-9._-]+?[-_. ]+v(?!\d+a(?![a-z0-9]))(?=\d)""", RegexOption.IGNORE_CASE)
+private val CORE_DOTTED_HEAD = Regex("""^v?\d+\.\d+""", RegexOption.IGNORE_CASE)
 private val LEADING_WORDS_NO_PRE = setOf("dev", "nightly", "daily", "canary", "snapshot", "ci", "git", "debug", "alpha", "beta", "pre", "preview", "rc", "test", "experimental")
 private val ISO_DATE_ONLY = Regex("""^(\d{4})-(\d{2})-(\d{2})$""")
 private val DOTTED_VER_TOKEN = Regex("""\d+\.\d+""")
@@ -73,15 +74,18 @@ private fun prenormalizeRawVersion(v: String?): String {
     if (s.isEmpty()) return ""
     if (SIMPLE_REV_R.matches(s)) return s
     // Strip harmless slug + v prefixes (e.g. "app-v4.2.1-release") without stripping genuine prerelease heads like "beta-2.0"
-    val slugM = LEADING_SLUG_V_PREFIX.find(s)
-    if (slugM != null) {
-        val head = slugM.value.lowercase().split('-', '_', '.').firstOrNull().orEmpty()
-        if (head !in LEADING_WORDS_NO_PRE) s = s.substring(slugM.range.last + 1)
-    }
-    val prefM = LEADING_VERSION_PREFIX.find(s)
-    if (prefM != null) {
-        val head = prefM.value.lowercase().split('-', '_', '.').firstOrNull().orEmpty()
-        if (head !in LEADING_WORDS_NO_PRE) s = s.substring(prefM.range.last + 1)
+    // or eating an already-started dotted version when a trailing ABI suffix contains "-v8a"/"-v7a" (e.g. Gboard Morphe, #378).
+    if (!CORE_DOTTED_HEAD.containsMatchIn(s)) {
+        val slugM = LEADING_SLUG_V_PREFIX.find(s)
+        if (slugM != null) {
+            val head = slugM.value.lowercase().split('-', '_', '.').firstOrNull().orEmpty()
+            if (head !in LEADING_WORDS_NO_PRE) s = s.substring(slugM.range.last + 1)
+        }
+        val prefM = LEADING_VERSION_PREFIX.find(s)
+        if (prefM != null) {
+            val head = prefM.value.lowercase().split('-', '_', '.').firstOrNull().orEmpty()
+            if (head !in LEADING_WORDS_NO_PRE) s = s.substring(prefM.range.last + 1)
+        }
     }
     if (s.startsWith("v", ignoreCase = true) && s.length > 1 && s[1].isDigit()) s = s.substring(1)
     return s.trim('-', '_', '.')
@@ -103,11 +107,32 @@ private fun parseLongSegments(raw: String): List<Long> =
  * Tier 4 = bare / GA (`-release`, `-prod.01`, `-stable`), Tier 5 = post-release (`1.2.3a`, `-hotfix`, `_83`).
  */
 internal fun parseVersionSpec(v: String?): ParsedVersion? {
+    val raw = v.orEmpty()
+    parsedVersions[raw]?.let { return it.version }
+    val parsed = readVersionSpec(raw)
+    if (parsedVersions.size > 4096) parsedVersions.clear()
+    parsedVersions[raw] = CachedVersion(parsed)
+    return parsed
+}
+
+/** Sorting releases asks for the same version strings over and over, and reading one runs up to a dozen patterns. */
+private val parsedVersions = java.util.concurrent.ConcurrentHashMap<String, CachedVersion>()
+private class CachedVersion(val version: ParsedVersion?)
+
+private fun readVersionSpec(v: String): ParsedVersion? {
     val s = prenormalizeRawVersion(v)
     if (s.isEmpty()) return null
     SIMPLE_REV_R.matchEntire(s)?.let { m ->
         val n = m.groupValues[1].toLongOrNull() ?: return null
         return ParsedVersion(listOf(n), 4, 0, "", emptyList())
+    }
+    // An ISO date carrying a GA word ("2026-09-17-release") is the same build as the bare date: the release tag says
+    // 2026-09-17 while the APK's own versionName keeps the suffix, so they have to compare equal (#344).
+    Regex("""^(\d{4})-(\d{2})-(\d{2})[-_.](?:release|stable|final|prod|ga|official)$""", RegexOption.IGNORE_CASE).matchEntire(s)?.let { dm ->
+        val y = dm.groupValues[1].toLongOrNull() ?: return null
+        val mo = dm.groupValues[2].toLongOrNull() ?: return null
+        val d = dm.groupValues[3].toLongOrNull() ?: return null
+        return ParsedVersion(trimTrailingZeros(listOf(y, mo, d)), 4, 0, "", emptyList())
     }
     ISO_DATE_ONLY.matchEntire(s)?.let { dm ->
         val y = dm.groupValues[1].toLongOrNull() ?: return null
@@ -149,6 +174,13 @@ internal fun parseVersionSpec(v: String?): ParsedVersion? {
     val body = rest.trimStart('-', '_', '.', ' ').lowercase()
     if (body.isEmpty()) return ParsedVersion(core, 4, 0, "", emptyList())
 
+    // Any 7..40 char hex git commit hash (e.g. "a1b2c3d", "b3f8901", "c402281") is a Tier 3 identity
+    // suffix, never an alpha/beta prerelease ("a" + "1" + "b2c3d").
+    if (GIT_HASH.matches(body)) {
+        val segs = OPAQUE_SEG_SPLIT.findAll(body).map { it.value.lowercase() }.toList()
+        return ParsedVersion(core, 3, 0, segs.firstOrNull { it.first().isLetter() }.orEmpty(), emptyList(), segs)
+    }
+
     val kwMatch = Regex("""^([a-z]+)(?:[-_.]?(\d+(?:\.\d+)*))?(.*)$""").matchEntire(body)
     if (kwMatch != null) {
         val word = kwMatch.groupValues[1]
@@ -185,6 +217,30 @@ internal fun parseVersionSpec(v: String?): ParsedVersion? {
 
 private val COUNTER_TOKEN = Regex("""^[a-z]{1,2}\d+$""")
 
+/** A git commit hash: 7 to 40 hex characters holding both a letter and a digit. Git never shortens one below 7 by default. */
+private val GIT_HASH = Regex("""^(?=.*[a-f])(?=.*\d)[0-9a-f]{7,40}$""")
+private val GIT_HASH_SUFFIX = Regex("""[-_.]([0-9a-f]{7,40})$""", RegexOption.IGNORE_CASE)
+
+/** Extracts a trailing git commit hash (7..40 hex chars with both a letter and a digit) from a version, tag, or filename stem. */
+internal fun extractGitHash(raw: String?): String? {
+    val s = raw?.trim().orEmpty()
+    val m = GIT_HASH_SUFFIX.find(s) ?: return null
+    val tok = m.groupValues[1].lowercase()
+    return tok.takeIf { GIT_HASH.matches(it) }
+}
+
+/** True when [app] publishes more than one distinct release tag on the same stream and parsed version (e.g. `v1.0-release.2` and `v1.0-release.3`). */
+private fun hasDistinctReleaseRevision(app: AppItem, offerOpt: VersionOption?): Boolean {
+    if (offerOpt == null) return false
+    val tag = offerOpt.tag.trim()
+    if (tag.isEmpty()) return false
+    return app.availableVersions.any {
+        it.type == offerOpt.type && it.tag.isNotBlank() &&
+            !it.tag.equals(tag, ignoreCase = true) &&
+            compareVersions(it.version, offerOpt.version) == 0
+    }
+}
+
 /** True when a Tier 3 opaque tag identifies the same build as the bare release instead of ordering
  *  against it. Apps bake all kinds of identity into a versionName: a git hash ("13.4.6-71ffa46"),
  *  a release codename ("3.7.5-Saffron", "3.7.5 Saffron"), a codename phrase
@@ -196,6 +252,8 @@ private val COUNTER_TOKEN = Regex("""^[a-z]{1,2}\d+$""")
 private fun isIdentitySuffix(p: ParsedVersion): Boolean {
     if (p.tier != 3 || p.opaque.isEmpty()) return false
     val joined = p.opaque.joinToString("")
+    // Checked before the counter shape: some hashes happen to be one letter and then only digits ("c402281", #399).
+    if (GIT_HASH.matches(joined)) return true
     // A hash or hash-like build id is one unbroken run of letters and digits, at least 6 long,
     // with both present ("71ffa46", "t6cac91817"). The tokenizer splits digit and letter runs
     // apart, so this is judged on the joined suffix, never per token, and counter tags are out.
@@ -235,6 +293,8 @@ private fun compareParsedVersions(a: ParsedVersion, b: ParsedVersion): Int {
     if (a.tier != b.tier) return a.tier.compareTo(b.tier)
     if (a.subRank != b.subRank) return a.subRank.compareTo(b.subRank)
     if (a.tier == 3 && (a.opaque.isNotEmpty() || b.opaque.isNotEmpty())) {
+        // Two git commit hashes never carry alphabetical order: date/revision decides whether one is newer.
+        if (GIT_HASH.matches(a.opaque.joinToString("")) && GIT_HASH.matches(b.opaque.joinToString(""))) return 0
         for (i in 0 until maxOf(a.opaque.size, b.opaque.size)) {
             val s1 = a.opaque.getOrNull(i) ?: return -1
             val s2 = b.opaque.getOrNull(i) ?: return 1
@@ -334,15 +394,8 @@ fun parseReleaseEpochMs(raw: String?): Long {
     val s = raw?.trim().orEmpty()
     if (s.isEmpty()) return 0L
     epochCache[s]?.let { return it }
-    val parsed = runCatching { java.time.Instant.parse(s).toEpochMilli() }
-        .recoverCatching { java.time.OffsetDateTime.parse(s).toInstant().toEpochMilli() }
-        .recoverCatching {
-            java.time.LocalDate.parse(s.take(10))
-                .atStartOfDay(java.time.ZoneOffset.UTC)
-                .toInstant()
-                .toEpochMilli()
-        }
-        .getOrDefault(0L)
+    val parsed = IsoTime.parseMillis(s)
+
     if (epochCache.size > 512) epochCache.clear()
     epochCache[s] = parsed
     return parsed
@@ -755,17 +808,26 @@ fun hasAvailableUpdate(
     val sameAsInstalled = isComparableVersion(offerCmp) && isComparableVersion(installed) && compareVersions(offerCmp, installed) == 0
     if (sameVersion || sameAsInstalled) {
         if (!enableRebuildDateCheck) return false
-        if (!isPatchedBuildApp(app)) return false
+        val patched = isPatchedBuildApp(app)
+        val installedHash = extractGitHash(installed)
+        val offerHash = extractGitHash(offerOpt?.version)
+            ?: extractGitHash(offerOpt?.tag)
+            ?: target.variant?.name?.substringBeforeLast('.')?.let(::extractGitHash)
+        if (installedHash != null && offerHash != null && installedHash.equals(offerHash, ignoreCase = true)) return false
+        val commitOrRevisionBuild = installedHash != null || offerHash != null || hasDistinctReleaseRevision(app, offerOpt)
+        if (!patched && !commitOrRevisionBuild) return false
         val remoteMs = parseReleaseEpochMs(target.releaseDate.ifBlank { offerOpt?.date })
         if (remoteMs <= 0L) return false
 
         val ownedOrLegacy = build != null && (build.sourceAppId.isBlank() || build.sourceAppId == app.id) &&
             (build.versionName == installed || compareVersions(build.versionName, installed) == 0)
         val recordedMs = if (ownedOrLegacy) parseReleaseEpochMs(build.releaseDate) else 0L
-        // Two dates or nothing. Without a recorded release date for the build on the phone there is no way to tell a newer
-        // rebuild from the same one, and guessing from APK size or install time reported rebuilds that were not there. An
-        // unknown build therefore counts as up to date; installing it once through Orion starts the comparison working.
-        if (recordedMs <= 0L) return false
+        // For patched rolling builds, two dates are required so unknown builds never guess.
+        // For commit-hashed or multi-revision same-version releases (e.g. release.2 -> release.3), fall back to the
+        // device install timestamp when releaseDate was not recorded yet so genuinely newer releases still surface
+        // without looping on the already-installed release.
+        val refMs = if (recordedMs > 0L) recordedMs else if (!patched && commitOrRevisionBuild) installedLastUpdateTime else 0L
+        if (refMs <= 0L) return false
         // A rebuild re-upload moves only the file's upload date. When the served option carries a
         // variant with the exact byte size of the build on the phone, it is the same build, and
         // the newer date alone is not an update (the Morphe rebuild treadmill). A verified install
@@ -774,7 +836,7 @@ fun hasAvailableUpdate(
         val verifiedReceipt = build != null && build.sourceAppId == app.id && build.variantKey.isNotEmpty() && build.variantKey == target.variantKey
         val recordedSize = build?.apkSize?.takeIf { it > 0L } ?: installedApkSize
         if (!verifiedReceipt && recordedSize > 0L && offerOpt?.variants?.any { it.size == recordedSize } == true) return false
-        return remoteMs > recordedMs + 60_000L
+        return remoteMs > refMs + 60_000L
     }
 
     // Update-match bridges when versions differ: manifest apkVersionCode & `_<N>` build suffix
@@ -824,6 +886,48 @@ fun otherStore(id: String, s: Settings): String? = s.installSources[id]?.takeIf 
 /** Orbit apps are ones the user added on purpose, so the other-stores filter never drops them. */
 fun isManaged(id: String, s: Settings) = s.appManage[id] ?: (Orbit.owns(id) || !(s.skipOtherStores && otherStore(id, s) != null))
 
+/** Hands the install of [catalogId] over to [orbitId] without reinstalling. The result is the state a fresh install from Orbit
+ *  leaves behind: the Orbit entry owns the package and the catalog entry holds no install record, so it is neither listed twice
+ *  nor parked under Not managed (#396). An entry without a [packageName] (a Magisk module) has no package to own, so there the
+ *  catalog entry is marked unmanaged instead. */
+fun transferCatalogOwnership(s: Settings, catalogId: String, orbitId: String, packageName: String? = null): Settings {
+    val streams = s.appStreams[catalogId]?.let { s.appStreams + (orbitId to it) } ?: s.appStreams
+    val handOffs = s.orbitHandOffs + (orbitId to catalogId)
+    if (normalizePackageName(packageName).isEmpty()) return s.copy(
+        installedVersions = s.installedVersions[catalogId]?.let { s.installedVersions + (orbitId to it) } ?: s.installedVersions,
+        installedBuilds = s.installedBuilds[catalogId]?.let { s.installedBuilds + (orbitId to it) } ?: s.installedBuilds,
+        installSources = s.installSources[catalogId]?.let { s.installSources + (orbitId to it) } ?: s.installSources,
+        appStreams = streams,
+        appManage = s.appManage + (catalogId to false) + (orbitId to true),
+        orbitHandOffs = handOffs,
+    )
+    return moveInstallRecord(s, catalogId, orbitId, packageName).copy(appStreams = streams, appManage = s.appManage - orbitId, orbitHandOffs = handOffs)
+}
+
+/** Undoes [transferCatalogOwnership] when the Orbit entry is removed, so the app goes back to being tracked by the catalog. Also
+ *  clears the Not managed mark that hand offs made before #396 left on the catalog entry. */
+fun restoreCatalogOwnership(s: Settings, catalogId: String, orbitId: String, packageName: String?): Settings =
+    moveInstallRecord(s, orbitId, catalogId, packageName).let {
+        it.copy(appManage = (if (it.appManage[catalogId] == false) it.appManage - catalogId else it.appManage) - orbitId, orbitHandOffs = it.orbitHandOffs - orbitId)
+    }
+
+/** Moves everything recorded about an install from one entry to another, including who owns the package. */
+private fun moveInstallRecord(s: Settings, from: String, to: String, packageName: String?): Settings {
+    fun <T> Map<String, T>.moved(): Map<String, T> = this[from]?.let { this - from + (to to it) } ?: this
+    val build = s.installedBuilds[from]?.let { if (it.sourceAppId == from) it.copy(sourceAppId = to) else it }
+    // Ownership is looked up by the package an entry declares, installs are filed under the one found on the phone
+    val owned = setOf(normalizePackageName(packageName), normalizePackageName(s.resolvedPackageNames[from])).filter { it.isNotEmpty() }.associateWith { to }
+    return s.copy(
+        installedVersions = s.installedVersions.moved(),
+        lastRemoteVersions = s.lastRemoteVersions.moved(),
+        installedBuilds = if (build != null) s.installedBuilds - from + (to to build) else s.installedBuilds,
+        installSources = s.installSources.moved(),
+        resolvedPackageNames = s.resolvedPackageNames.moved(),
+        packageOwners = s.packageOwners + owned,
+        installProvenance = s.installProvenance + owned,
+    )
+}
+
 val PC_OS_FILTERS = listOf("All", "Windows", "macOS", "Linux")
 
 fun matchesPcOs(app: AppItem, os: String): Boolean {
@@ -839,6 +943,17 @@ fun matchesPcOs(app: AppItem, os: String): Boolean {
         "Linux" -> listOf(".appimage", ".deb", ".rpm", ".flatpak", ".snap", ".tar.gz", ".tar.xz", "linux").any { it in hay }
         else -> true
     }
+}
+
+/** Several catalog entries can list one package (forks that kept the original application id, or builds of one app). The sync
+ *  records the installed copy for one of them. For every other entry the phone's copy is somebody else's, so its page must not
+ *  call it installed or offer an update from the other app's version. */
+fun packageHeldByAnotherEntry(app: AppItem, s: Settings, catalog: List<AppItem>): Boolean {
+    fun recorded(id: String) = !s.installedVersions[id].isNullOrEmpty()
+    if (recorded(app.id) || Orbit.owns(app.id)) return false
+    val key = normalizePackageName(s.resolvedPackageNames[app.id] ?: app.packageName)
+    if (key.isEmpty()) return false
+    return catalog.any { o -> o.id != app.id && recorded(o.id) && normalizePackageName(s.resolvedPackageNames[o.id] ?: o.packageName) == key }
 }
 
 fun pkgInfoForApp(app: AppItem, s: Settings, installedPkgs: Map<String, PkgInfo>): PkgInfo? {
@@ -902,8 +1017,9 @@ fun availableUpdates(
         if (inst.isNullOrEmpty() || !isManaged(a.id, s)) return@filter false
         if (!hasAvailableUpdateForSettings(a, s, inst, installedPkgs, deviceArch, abis)) return@filter false
         if (isUpdateIgnored(a, s, now)) return@filter false
-        // A rebuild of the version already installed is only real if the upstream pass confirmed it for this build.
-        if (isSameVersion(offeredUpdateVersion(a, s), inst)) {
+        // Patched rolling builds keep one version forever and rely on a live upstream verdict so mirror lag never makes rows flicker.
+        // Non-patched commit-hashed or multi-revision releases (e.g. release.2 -> release.3) use their own published tags and dates.
+        if (isPatchedBuildApp(a) && isSameVersion(offeredUpdateVersion(a, s), inst)) {
             val verdict = rebuildVerdicts[a.id] ?: return@filter false
             if (verdict.installed != inst || verdict.buildStamp != installedBuildStamp(s.installedBuilds[a.id]) || !verdict.available) return@filter false
         }
@@ -1007,14 +1123,28 @@ fun installFailureText(ctx: Context, msg: String?, name: String): Pair<String, S
 fun isActionableInstallFailure(msg: String): Boolean = listOf(
     "NO_MATCHING_ABIS", "CPU_ABI", "VERSION_DOWNGRADE", "INSUFFICIENT_STORAGE", "OLDER_SDK",
     "DUPLICATE_PERMISSION", "DUPLICATE_PACKAGE", "CONFLICTING_PROVIDER", "USER_RESTRICTED",
+    "VERIFICATION_FAILURE", "VERIFICATION_TIMEOUT",
 ).any { it in msg }
+
+/** The failure behind [code], the result Android's installer screen hands back, when Play Protect or another verifier stopped the
+ *  install. Asking a second time cannot help there. Null for every other result, a cancel included. */
+fun verifierBlock(code: Int): String? = when (code) {
+    -21 -> "INSTALL_FAILED_VERIFICATION_TIMEOUT"
+    -22 -> "INSTALL_FAILED_VERIFICATION_FAILURE"
+    else -> null
+}
 // endregion
 
 fun sanitizeDownloadUrl(url: String?): String {
     val t = url?.trim().orEmpty()
     if (t.isEmpty()) return "#"
-    return runCatching { URI(t).takeIf { it.scheme?.lowercase() in setOf("http", "https") && !it.host.isNullOrEmpty() }?.let { t } }.getOrNull() ?: "#"
+    fun web(s: String) = runCatching { URI(s).takeIf { it.scheme?.lowercase() in setOf("http", "https") && !it.host.isNullOrEmpty() }?.let { s } }.getOrNull()
+    // Some hosts publish file links with raw spaces or brackets ("…/Photomath v8.48.0 (PREMIUM).apk"), which URI rejects: the link
+    // is then read again with only the characters a URL cannot hold percent-encoded, and everything else stays as it was.
+    return web(t) ?: web(ILLEGAL_URL_CHARS.replace(t) { m -> m.value.toByteArray(Charsets.UTF_8).joinToString("") { b -> "%%%02X".format(b.toInt() and 0xff) } }) ?: "#"
 }
+
+private val ILLEGAL_URL_CHARS = Regex("[^A-Za-z0-9\\-._~:/?#@!$&'()*+,;=%]")
 
 // region deep links
 object Share {
@@ -1238,9 +1368,9 @@ private fun baseVariantArchLabel(v: AppVariant): String {
     if (variantFormFactor(v) == FormFactor.TV) return "TV"
     val raw = v.name.ifBlank { v.url.substringBefore('?').substringBefore('#').substringAfterLast('/') }
     val arch = if (v.name.isNotBlank()) {
-        CatalogProcessor.determineArch(v.name)
-    } else if (raw.isNotBlank() && ("." in raw || CatalogProcessor.determineArch(raw) != "Universal")) {
-        CatalogProcessor.determineArch(raw)
+        CatalogProcessor.determineArch(v.name, v.product)
+    } else if (raw.isNotBlank() && ("." in raw || CatalogProcessor.determineArch(raw, v.product) != "Universal")) {
+        CatalogProcessor.determineArch(raw, v.product)
     } else {
         v.arch
     }
@@ -1302,10 +1432,16 @@ fun variantLabel(v: AppVariant, all: List<AppVariant> = emptyList()): String {
     val siblings = all.filter { baseVariantArchLabel(it) == base }
     if (siblings.size <= 1) return base
     val extra = variantDisambiguator(v, siblings)?.takeIf { it.isNotBlank() } ?: return base
-    // The distinguishing token sometimes just repeats the base ("Universal · universal", "Universal · all")
-    if (extra.equals(base, ignoreCase = true) || (base == "Universal" && extra.lowercase() in setOf("universal", "all"))) return base
-    return "$base · $extra"
+    // The distinguishing token sometimes just repeats the base ("Universal · universal", "Universal · all",
+    // or compound "Universal · full-universal" / "Universal · foss-universal" on SimpMusic, #337).
+    val clean = if (base == "Universal") {
+        extra.replace(REDUNDANT_UNIVERSAL_TOKEN, "").trim('-', '_', '.', ' ').ifBlank { extra }
+    } else extra
+    if (clean.equals(base, ignoreCase = true) || (base == "Universal" && clean.lowercase() in setOf("universal", "all"))) return base
+    return "$base · $clean"
 }
+
+private val REDUNDANT_UNIVERSAL_TOKEN = Regex("""(?:^|[-_. ])universal(?=$|[-_. ])""", RegexOption.IGNORE_CASE)
 
 enum class FormFactor { PHONE, TV, WATCH }
 
@@ -1316,7 +1452,9 @@ private val WATCH_BUILD_CAMEL = Regex("""[a-z]Wear(?:$|[^A-Za-z])""")
 
 /** Which kind of device a build is made for, judged from its file name only ("AudifyTV-1.9.6.apk" is TV, "AudifyWear" is a watch). */
 fun variantFormFactor(v: AppVariant): FormFactor {
-    val n = v.name.ifBlank { v.url.substringBefore('?').substringBefore('#').trimEnd('/').substringAfterLast('/') }
+    val full = v.name.ifBlank { v.url.substringBefore('?').substringBefore('#').trimEnd('/').substringAfterLast('/') }
+    // The app's own name is not a build marker: "OwnTV-Mobile-v1.1.2.apk" is a phone build of an app called OwnTV Mobile
+    val n = v.product.split(' ').filter { it.isNotEmpty() }.fold(full) { acc, w -> acc.replace(w, "", ignoreCase = true) }
     return when {
         TV_BUILD_WORD.containsMatchIn(n) || TV_BUILD_CAMEL.containsMatchIn(n) -> FormFactor.TV
         WATCH_BUILD_WORD.containsMatchIn(n) || WATCH_BUILD_CAMEL.containsMatchIn(n) -> FormFactor.WATCH
@@ -1341,12 +1479,22 @@ fun applyFormFactor(list: List<Pair<AppVariant, Pair<Boolean, Boolean>>>, device
  * the listing keyword pushed into secondary beside an fdroid primary) open the picker,
  * as does a lone secondary build, which the user should see and tap themselves.
  */
-fun lockedVariantPick(picks: List<AppVariant>, secondary: List<AppVariant>, s: Settings): AppVariant? {
+fun lockedVariantPick(
+    picks: List<AppVariant>,
+    secondary: List<AppVariant>,
+    s: Settings,
+    device: FormFactor = if (Device.isTv) FormFactor.TV else FormFactor.PHONE,
+): AppVariant? {
     if (!s.lockVariant || s.preferredVariant.isEmpty()) return null
-    val matches = (picks + secondary.filter(::isInstallableVariant))
+    val wantTv = device == FormFactor.TV || s.preferredVariant.equals("TV", true)
+    val allMatches = (picks + secondary.filter(::isInstallableVariant))
         .distinctBy { it.url }
         .filter { it.arch.equals(s.preferredVariant, true) }
-    val only = matches.singleOrNull() ?: return null
+    // On a phone/tablet, TV builds (e.g. BitChordTV-arm64-v8a) belong in extra APKs and must not
+    // trigger the picker against a single phone build of the locked architecture (#337).
+    val scoped = if (!wantTv) allMatches.filter { variantFormFactor(it) == FormFactor.PHONE }.ifEmpty { allMatches }
+        else allMatches.filter { variantFormFactor(it) == FormFactor.TV }.ifEmpty { allMatches }
+    val only = scoped.singleOrNull() ?: return null
     if (picks.none { it.url == only.url }) return null
     // A TV or watch build is a different form factor, not the locked phone arch flavor
     if (variantFormFactor(only) != FormFactor.PHONE && !s.preferredVariant.equals("TV", true)) return null
@@ -1357,17 +1505,25 @@ fun lockedVariantPick(picks: List<AppVariant>, secondary: List<AppVariant>, s: S
  *  primary and secondary variants, ordered by flavor rank, because a listing keyword can push
  *  the standard build into secondary while an fdroid flavor stays primary; the lock the user
  *  set should surface the best flavor of their arch, not whichever the keyword kept. Other-arch
- *  builds tuck into the hidden "show all APKs" section so nothing becomes unreachable. When no
- *  locked-arch build exists anywhere the full primary list shows, never an empty picker, and
- *  secondary builds keep their existing hidden behavior. */
-fun lockedPickerSplit(primary: List<AppVariant>, secondary: List<AppVariant>, s: Settings): Pair<List<AppVariant>, List<AppVariant>> {
+ *  and wrong-form-factor builds tuck into the hidden "show all APKs" section so nothing becomes
+ *  unreachable. When no locked-arch build exists anywhere the full primary list shows, never an
+ *  empty picker, and secondary builds keep their existing hidden behavior. */
+fun lockedPickerSplit(
+    primary: List<AppVariant>,
+    secondary: List<AppVariant>,
+    s: Settings,
+    device: FormFactor = if (Device.isTv) FormFactor.TV else FormFactor.PHONE,
+): Pair<List<AppVariant>, List<AppVariant>> {
     val primaryUrls = primary.mapTo(HashSet()) { it.url }
     val extra = secondary.filter { it.url !in primaryUrls }.distinctBy { it.url }
     if (!s.lockVariant || s.preferredVariant.isEmpty()) return primary to extra
     val pool = (primary + extra).distinctBy { it.url }
-    val shown = pool.filter { it.arch.equals(s.preferredVariant, true) }
+    val archMatches = pool.filter { it.arch.equals(s.preferredVariant, true) }
         .sortedBy { CatalogProcessor.flavorRank(it.name.ifBlank { it.url }) }
-    if (shown.isEmpty()) return primary to extra
+    if (archMatches.isEmpty()) return primary to extra
+    val wantTv = device == FormFactor.TV || s.preferredVariant.equals("TV", true)
+    val shown = if (!wantTv) archMatches.filter { variantFormFactor(it) == FormFactor.PHONE }.ifEmpty { archMatches }
+        else archMatches.filter { variantFormFactor(it) == FormFactor.TV }.ifEmpty { archMatches }
     val shownUrls = shown.mapTo(HashSet()) { it.url }
     return shown to pool.filter { it.url !in shownUrls }
 }
@@ -1496,6 +1652,54 @@ fun appUpdateIssueUrl(app: AppItem, fieldLabel: String, current: String, suggest
 }
 // endregion
 
+/** Formats an app's version string (`Name vVersion`) for clipboard copy on the detail page. */
+fun formatAppCopyVersion(appName: String, installed: String?, offered: String?): String {
+    val ver = (installed?.takeIf { it.isNotBlank() } ?: offered?.takeIf { it.isNotBlank() } ?: "").removePrefix("v")
+    return if (ver.isNotEmpty()) "$appName v$ver" else appName
+}
+
+/** Returns the browsable HTTPS source repository URL for [app] when known, or null if none is listed. */
+fun sourceRepoWebUrl(app: AppItem): String? {
+    val src = appRepo(app) ?: return null
+    val path = src.repoPath.trim('/')
+    if ('/' !in path) return null
+    return when (src.provider) {
+        "github" -> "https://github.com/$path"
+        "gitlab" -> "https://${src.domain?.ifBlank { null } ?: "gitlab.com"}/$path"
+        "codeberg" -> "https://codeberg.org/$path"
+        else -> null
+    }
+}
+
+/** An APK filter for [keyword] that also keeps the flavor of [picked]: "aShellYou" matches the fdroid and the github file of one
+ *  release, "aShellYou.*github" only the latter (#397). [siblings] are the files [picked] was chosen from. Returns [keyword] as it
+ *  is when the files differ by architecture only, or when no lasting word tells them apart (a word with digits is likely a version). */
+fun flavorFilter(keyword: String, picked: AppVariant, siblings: List<AppVariant>): String {
+    val arch = baseVariantArchLabel(picked)
+    val same = siblings.filter { it.name.isNotBlank() && baseVariantArchLabel(it) == arch }
+    if (same.size <= 1 || picked !in same) return keyword
+    fun word(v: AppVariant) = variantDisambiguator(v, same)?.takeIf { w -> w.isNotBlank() && w != "default" && w.none { it.isDigit() || it == '·' } }
+    fun esc(w: String) = buildString { w.forEach { c -> if (c in "\\^$.|?*+()[]{}") append('\\'); append(c) } }
+    val name = picked.name.lowercase()
+    val kw = keyword.trim().takeIf { it.isNotEmpty() && it.lowercase() in name }.orEmpty()
+    val own = word(picked)
+    val filter = if (own != null) {
+        val at = name.indexOf(own.lowercase()); val kwAt = name.indexOf(kw.lowercase())
+        when {
+            kw.isEmpty() -> esc(own)
+            at >= kwAt + kw.length -> "${esc(kw)}.*${esc(own)}"
+            at + own.length <= kwAt -> "${esc(own)}.*${esc(kw)}"
+            else -> esc(own)
+        }
+    } else {
+        // The plain build has no word of its own ("app.apk" beside "app-fdroid.apk"), so the others are named instead
+        val others = same.filter { it != picked }.map { word(it) ?: return keyword }.distinct()
+        "^(?!.*(?:${others.joinToString("|") { esc(it) }})).*${esc(kw)}"
+    }
+    val rx = runCatching { Regex(filter, RegexOption.IGNORE_CASE) }.getOrNull() ?: return keyword
+    return if (rx.containsMatchIn(picked.name) && same.none { it != picked && rx.containsMatchIn(it.name) }) filter else keyword
+}
+
 // region forced store update
 private val SEMVER = Regex("(\\d+)\\.(\\d+)\\.(\\d+)")
 fun compareSemver(a: String, b: String): Int {
@@ -1516,6 +1720,17 @@ private fun naturalCompare(a: String, b: String): Int {
 
 fun isStoreUpdateAvailable(cur: String, latest: String?) = !latest.isNullOrEmpty() && compareStoreVersion(cur, latest) < 0
 fun shouldForceStoreUpdate(cur: String, min: String?) = !min.isNullOrEmpty() && compareStoreVersion(cur, min) < 0
+
+const val STORE_UPDATE_SNOOZE_DAYS = 3
+
+/** True when the current installed version is still eligible for its single 3-day snooze.
+ *  Once snoozed on [cur], the user cannot snooze again — even for a newer release — until they actually update. */
+fun canPostponeStoreUpdate(cur: String, min: String?, postponedFromVersion: String): Boolean =
+    !shouldForceStoreUpdate(cur, min) && !postponedFromVersion.equals(cur, ignoreCase = true)
+
+/** Returns true when an optional store self-update is currently inside its one-time 3-day snooze window. */
+fun isStoreUpdatePostponed(cur: String, min: String?, postponedUntilMs: Long, nowMs: Long): Boolean =
+    !shouldForceStoreUpdate(cur, min) && postponedUntilMs > nowMs
 
 /** Version comparison for Orion's own channel, pre-release aware: `3.6.0-beta.2` ranks below `3.6.0`, `beta.10` above
  *  `beta.9`, and `rc.1` above `beta.2`. The catalog's [compareSemver] ignores suffixes on purpose (app versions are compared
@@ -1868,7 +2083,10 @@ fun packageCandidates(
     val p = app.packageName?.ifEmpty { null } ?: return emptyList()
     val pLow = normalizePackageName(p)
     // Nightly/channel builds that accidentally carry a shared stable package id must not claim the stable install
-    val effectiveBase = if (pLow == "com.brave.browser" && CHANNEL_ID_HINT.containsMatchIn("${app.id} ${app.name}")) "com.brave.browser_nightly" else p
+    val hint = "${app.id} ${app.name}".lowercase()
+    val effectiveBase = if (pLow == "com.brave.browser" && CHANNEL_ID_HINT.containsMatchIn(hint)) {
+        if ("beta" in hint) "com.brave.browser_beta" else "com.brave.browser_nightly"
+    } else p
     val prefix = "$effectiveBase."
     val under = "${effectiveBase}_"
     val channels = installed.filter {
@@ -1985,6 +2203,14 @@ val ICON_PATHS = listOf("fastlane/metadata/android/en-US/images/icon.png", "meta
     "app/src/main/res/mipmap-xxxhdpi/ic_launcher.png", "app/src/main/res/mipmap-xxxhdpi/ic_launcher.webp", "app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png",
     "app/src/main/res/mipmap-xxhdpi/ic_launcher.png", "app/src/main/res/mipmap-xxhdpi/ic_launcher.webp", "android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png",
     "fastlane/metadata/android/en-GB/images/icon.png")
+/** Icon links to try for a repo, in order: the store metadata icon (F-Droid/fastlane), then the chosen module's launcher mipmaps
+ *  (largest first, PNG before WebP at each size), then the remaining known paths. The first one that answers is used, so a
+ *  launcher WebP never beats an icon the project published for stores. */
+fun iconCandidates(module: String? = null): List<String> {
+    val store = ICON_PATHS.filter { it.endsWith("/images/icon.png") }
+    val own = module?.let { m -> listOf("xxxhdpi", "xxhdpi", "xhdpi").flatMap { d -> listOf("png", "webp").map { e -> "$m/src/main/res/mipmap-$d/ic_launcher.$e" } } }.orEmpty()
+    return (store + own + ICON_PATHS).distinct()
+}
 /** Folders of store screenshots in F-Droid/fastlane metadata. */
 val SCREENSHOT_DIRS = listOf("fastlane/metadata/android/en-US/images/phoneScreenshots", "metadata/en-US/images/phoneScreenshots", "fastlane/metadata/android/en-GB/images/phoneScreenshots")
 
@@ -2345,5 +2571,54 @@ fun resolveBundleApps(
 ): List<AppItem> {
     val removed = if (removedIds is Set<*>) removedIds else removedIds.toSet()
     return (baseApps.filter { it.id !in removed } + extraIds.mapNotNull(findApp)).distinctBy { it.id }
+}
+
+/** Filters auto-update candidates by the user's configured scope ("library", "orbit", or "both"). */
+fun filterAutoUpdateApps(apps: List<AppItem>, scope: String): List<AppItem> = when (scope) {
+    "library" -> apps.filter { !Orbit.owns(it.id) }
+    "orbit" -> apps.filter { Orbit.owns(it.id) }
+    else -> apps
+}
+
+/** Formats download progress as MB alongside percentage when byte counts are known. */
+fun formatDownloadProgress(downloadedBytes: Long, totalBytes: Long, percent: Int): String {
+    val pct = percent.coerceIn(0, 100)
+    fun mb(bytes: Long): String = String.format(java.util.Locale.US, "%.1f MB", bytes.coerceAtLeast(0L) / 1_048_576.0)
+    return when {
+        totalBytes > 0L && downloadedBytes >= 0L -> "${mb(downloadedBytes.coerceAtMost(totalBytes))} / ${mb(totalBytes)} · $pct%"
+        downloadedBytes > 0L -> mb(downloadedBytes)
+        else -> "$pct%"
+    }
+}
+
+/** First visible tab key belonging to [targetDock] (0 = Dock 1, 1 = Dock 2), respecting hidden tabs. */
+fun firstTabKeyForDock(s: Settings, targetDock: Int): String? {
+    val (d1, d2) = s.activeDocks()
+    val keys = if (targetDock == 1 && s.dock2Enabled) d2 else d1
+    return keys.firstOrNull { it == "about" || it !in s.hiddenTabs }
+}
+
+/** Required fields still missing after auto-detection in the step-by-step repo submission flow. */
+enum class SubmissionMissingField { REPO_OR_SOURCE, NAME, DESCRIPTION, ICON, PACKAGE_NAME, SCREENSHOTS }
+
+fun missingSubmissionFields(
+    android: Boolean,
+    tv: Boolean,
+    repoUrl: String,
+    downloadUrl: String,
+    name: String,
+    description: String,
+    icon: String,
+    packageName: String,
+    shotsCount: Int,
+    allowNoShots: Boolean,
+): List<SubmissionMissingField> = buildList {
+    val hasSource = if (android) repoUrl.isNotBlank() else if (tv) repoUrl.isNotBlank() || downloadUrl.isNotBlank() else downloadUrl.isNotBlank()
+    if (!hasSource) add(SubmissionMissingField.REPO_OR_SOURCE)
+    if (name.isBlank()) add(SubmissionMissingField.NAME)
+    if (description.isBlank()) add(SubmissionMissingField.DESCRIPTION)
+    if (icon.isBlank()) add(SubmissionMissingField.ICON)
+    if (android && packageName.isBlank()) add(SubmissionMissingField.PACKAGE_NAME)
+    if (!allowNoShots && shotsCount < 3) add(SubmissionMissingField.SCREENSHOTS)
 }
 // endregion

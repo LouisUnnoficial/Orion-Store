@@ -207,10 +207,13 @@ private fun Filters(vm: MainViewModel, ts: TabViewState, cats: List<String>, cou
             }
             // TV remotes cannot pull to refresh, so the button shows on modern too
             if (!modern || Device.isTv) IconButton(vm::reload, enabled = !vm.refreshing) { if (vm.refreshing) LoadingIndicator(Modifier.size(24.dp)) else Icon(Sym.Refresh, stringResource(R.string.common_refresh)) }
-            vm.submissionCooldown?.let { AssistChip({}, { Text(it) }, leadingIcon = { Icon(Sym.Schedule, null, Modifier.size(16.dp)) }, enabled = false) }
-                ?: TextButton({ vm.open(Overlay.SUBMISSION) }, shapes = ButtonDefaults.shapes()) {
-                    Icon(Sym.AddCircleOutline, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text(stringResource(R.string.store_submit_app))
-                }
+            val submitInDock = LocalS.current.dockAction == "submit"
+            if (!submitInDock) {
+                vm.submissionCooldown?.let { AssistChip({}, { Text(it) }, leadingIcon = { Icon(Sym.Schedule, null, Modifier.size(16.dp)) }, enabled = false) }
+                    ?: TextButton({ vm.open(Overlay.SUBMISSION) }, shapes = ButtonDefaults.shapes()) {
+                        Icon(Sym.AddCircleOutline, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text(stringResource(R.string.store_submit_app))
+                    }
+            }
         }
     }
 }
@@ -260,10 +263,13 @@ fun Shot(url: String, maxW: Dp, maxH: Dp, modifier: Modifier = Modifier, portrai
     val shape = RoundedCornerShape(corner)
     val skeleton by animateFloatAsState(if (loaded) 0f else 1f, MaterialTheme.motionScheme.defaultEffectsSpec(), label = "sk")
     val bg = MaterialTheme.colorScheme.surfaceContainerHigh
-    val src = remember(url) { optimizedImageUrl(url, null, 720) }
+    val proxied = remember(url) { optimizedImageUrl(url, null, 720) }
+    // Fall back from the image optimizer straight to the raw URL before hiding a screenshot (#395).
+    var useRaw by remember(url) { mutableStateOf(false) }
+    val src = if (useRaw || proxied == url) url else proxied
     AsyncImage(src, null,
         modifier.size(w, w / r).then(if (onClick != null) Modifier.springClick(shape, onClick = onClick) else Modifier.clip(shape)).drawBehind { if (skeleton > 0f) drawRect(bg.copy(alpha = skeleton)) },
-        contentScale = ContentScale.Crop, onError = { failed = true }, onSuccess = {
+        contentScale = ContentScale.Crop, onError = { if (!useRaw && proxied != url) useRaw = true else failed = true }, onSuccess = {
             val i = it.result.image; val k = i.width.toFloat() / i.height.coerceAtLeast(1); shotRatios[url] = k; loaded = true
             if (anim.targetValue != k) scope.launch { if (it.result.dataSource == coil3.decode.DataSource.MEMORY_CACHE) anim.snapTo(k) else anim.animateTo(k, spec) }
         })

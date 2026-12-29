@@ -74,6 +74,8 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.graphics.shapes.RoundedPolygon
@@ -119,6 +121,8 @@ data class IdentityRestore(
     val favorites: List<String>?,
     val orbit: List<OrbitApp>? = null,
     val orbitIcons: Map<String, String> = emptyMap(),
+    val tokensRestored: Boolean = false,
+    val hasEncryptedTokens: Boolean = false,
 )
 
 /** Encodes small local Orbit icon files (< 512 KB) so device-to-device backups keep custom local icons intact. */
@@ -161,7 +165,15 @@ fun unpackOrbitIcons(ctx: Context, orbit: List<OrbitApp>, packed: Map<String, St
     }
 }
 
-fun identityExport(s: Settings, favorites: List<String>, now: Long, orbit: List<OrbitApp> = emptyList(), orbitIcons: Map<String, String> = emptyMap()): String {
+fun identityExport(
+    s: Settings,
+    favorites: List<String>,
+    now: Long,
+    orbit: List<OrbitApp> = emptyList(),
+    orbitIcons: Map<String, String> = emptyMap(),
+    tokenPassphrase: String? = null,
+): String {
+    val encryptedTokens = tokenPassphrase?.takeIf { it.isNotBlank() }?.let { TokenVault.encrypt(s, it) }
     val data = buildJsonObject {
         put("adWatchCount", s.adWatchCount); put("submissionCount", s.submissionCount); put("changeRequestCount", s.changeRequestCount)
         // Cosmetic unlock progress, the dino high score and game XP live nowhere else: leaving them out of the file made a
@@ -176,8 +188,9 @@ fun identityExport(s: Settings, favorites: List<String>, now: Long, orbit: List<
         put("lastSubmissionTime", s.lastSubmissionTime); put("lastLeaderboardSubmissionTime", s.lastLeaderboardSubmissionTime)
         put("isLegend", s.isLegend); put("isContributor", s.isContributor); put("isDevUnlocked", s.isDevUnlocked)
         put("theme", s.theme); put("palette", s.palette); put("appFont", s.appFont); put("fontScale", jsNum(s.fontScale)); put("customFonts", json.encodeToJsonElement(s.customFonts)); put("customPalettes", json.encodeToJsonElement(s.customPalettes)); put("storeLayout", s.storeLayout)
-        put("isOled", s.isOled); put("hiddenTabs", json.encodeToJsonElement(s.hiddenTabs)); put("disableAnimations", s.disableAnimations)
-        put("dock2Enabled", s.dock2Enabled); put("defaultDock", s.defaultDock); put("dock1Tabs", json.encodeToJsonElement(s.dock1Tabs)); put("dock2Tabs", json.encodeToJsonElement(s.dock2Tabs))
+        put("isOled", s.isOled); put("systemDarkTheme", s.systemDarkTheme); put("hiddenTabs", json.encodeToJsonElement(s.hiddenTabs)); put("disableAnimations", s.disableAnimations)
+        put("dock2Enabled", s.dock2Enabled); put("defaultDock", s.defaultDock); put("dockStyle", s.dockStyle); put("dock1Tabs", json.encodeToJsonElement(s.dock1Tabs)); put("dock2Tabs", json.encodeToJsonElement(s.dock2Tabs))
+        put("dockAction", s.dockAction); put("showDetailBackArrow", s.showDetailBackArrow)
         put("compactMode", s.compactMode); put("showAppAbout", s.showAppAbout); put("bottomNavScale", jsNum(s.bottomNavScale)); put("highRefreshRate", s.highRefreshRate); put("immersive", s.immersive); put("perfMode", s.perfMode)
         put("pullToRefreshCharacter", s.pullToRefreshCharacter); put("hapticEnabled", s.hapticEnabled); put("glassEffect", s.glassEffect)
         put("aiSounds", s.aiSounds); put("soundEnabled", s.soundEnabled); put("soundVolume", jsNum(s.soundVolume)); put("autoCleanCache", s.autoCleanCache)
@@ -189,10 +202,10 @@ fun identityExport(s: Settings, favorites: List<String>, now: Long, orbit: List<
         put("soundLeaderboard", s.soundLeaderboard); put("soundApkDelete", s.soundApkDelete); put("soundUninstall", s.soundUninstall)
         put("soundVolumeAdjust", s.soundVolumeAdjust); put("soundRecommendedScroll", s.soundRecommendedScroll); put("soundCardRowScroll", s.soundCardRowScroll)
         put("quickTiles", s.quickTiles?.let { json.encodeToJsonElement(it) } ?: JsonNull); put("settingsOrder", json.encodeToJsonElement(s.settingsOrder))
-        put("autoUpdateEnabled", s.autoUpdateEnabled); put("autoInstall", s.autoInstall); put("wifiOnly", s.wifiOnly); put("autoWifiOnly", s.autoWifiOnly); put("stableOnly", s.stableOnly)
+        put("autoUpdateEnabled", s.autoUpdateEnabled); put("autoUpdateScope", s.autoUpdateScope); put("autoInstall", s.autoInstall); put("wifiOnly", s.wifiOnly); put("autoWifiOnly", s.autoWifiOnly); put("stableOnly", s.stableOnly)
         put("autoSkip", json.encodeToJsonElement(s.autoSkip)); put("checkEveryMin", s.checkEveryMin)
         put("includePreReleases", s.includePreReleases); put("orbitIncludePre", s.orbitIncludePre); put("storeBeta", s.storeBeta)
-        put("orbitSort", json.encodeToJsonElement(s.orbitSort)); put("orbitMinAgeDays", s.orbitMinAgeDays)
+        put("orbitSort", json.encodeToJsonElement(s.orbitSort)); put("orbitMinAgeDays", s.orbitMinAgeDays); put("maxDownloads", s.maxDownloads)
         put("seenOrbitHello", s.seenOrbitHello); put("orbitSharePromptAt", s.orbitSharePromptAt)
         put("deleteApk", s.deleteApk); put("useShizuku", s.useShizuku); put("installCurrentUserOnly", s.installCurrentUserOnly)
         put("lockVariant", s.lockVariant); put("preferredVariant", s.preferredVariant); put("offWifiInstall", s.offWifiInstall)
@@ -204,10 +217,20 @@ fun identityExport(s: Settings, favorites: List<String>, now: Long, orbit: List<
         put("extraBundleApps", json.encodeToJsonElement(s.extraBundleApps)); put("favorites", json.encodeToJsonElement(favorites))
         put("orbit", json.encodeToJsonElement(orbit))
         if (orbitIcons.isNotEmpty()) put("orbitIcons", json.encodeToJsonElement(orbitIcons))
+        if (encryptedTokens != null) put("encryptedTokens", json.encodeToJsonElement(encryptedTokens))
         put("timestamp", now)
     }
     val pkg = buildJsonObject { put("data", data); put("sig", sha256Hex((data.toString() + ID_SALT).toByteArray())); put("ver", "1.2") }
     return Base64.encodeToString(pkg.toString().toByteArray(), Base64.NO_WRAP)
+}
+
+fun identityHasEncryptedTokens(raw: String): Boolean {
+    val text = runCatching { String(Base64.decode(raw.trim(), Base64.DEFAULT)) }.getOrNull()?.takeIf { it.trimStart().startsWith("{") } ?: raw
+    return runCatching {
+        val pkg = json.parseToJsonElement(text).jsonObject
+        val d = pkg["data"] as? JsonObject ?: return false
+        d["encryptedTokens"] is JsonObject
+    }.getOrDefault(false)
 }
 
 class IdentityError(@StringRes val resId: Int) : Exception()
@@ -216,7 +239,7 @@ private inline fun <reified T> JsonObject.or(k: String, fb: T): T =
     get(k)?.takeIf { it !is JsonNull }?.let { runCatching { json.decodeFromJsonElement<T>(it) }.getOrNull() } ?: fb
 
 /** Returns merged settings plus favorites and Orbit apps (null = keep current). Throws IdentityError with the user-facing message resource. */
-fun identityImport(raw: String, c: Settings): IdentityRestore {
+fun identityImport(raw: String, c: Settings, tokenPassphrase: String? = null): IdentityRestore {
     val text = runCatching { String(Base64.decode(raw.trim(), Base64.DEFAULT)) }.getOrNull()?.takeIf { it.trimStart().startsWith("{") } ?: raw
     val d: JsonObject; val sig: String
     try {
@@ -229,11 +252,23 @@ fun identityImport(raw: String, c: Settings): IdentityRestore {
     // The signing salt ships in the APK, so a valid signature alone doesn't prove the numbers are real
     if (!Xp.plausible(merged, System.currentTimeMillis())) throw IdentityError(R.string.settings_this_save_has_more_progress_than)
     // Tier badges follow the level: drop the claimed ones and the level watcher grants back whatever the restored XP really earns
-    val fair = merged.copy(unlockedBadges = merged.unlockedBadges.filter { b -> TIER_BADGES.none { it.second == b } })
+    var fair = merged.copy(unlockedBadges = merged.unlockedBadges.filter { b -> TIER_BADGES.none { it.second == b } })
+    val encEl = d["encryptedTokens"] as? JsonObject
+    var tokensRestored = false
+    if (encEl != null && !tokenPassphrase.isNullOrBlank()) {
+        val payload = try {
+            val bundle = json.decodeFromJsonElement<EncryptedTokenBundle>(encEl)
+            TokenVault.decrypt(bundle, tokenPassphrase)
+        } catch (_: Exception) {
+            throw IdentityError(R.string.settings_backup_wrong_passphrase)
+        }
+        fair = TokenVault.applyTokens(fair, payload)
+        tokensRestored = true
+    }
     val fav = (d["favorites"] as? JsonArray)?.let { d.or<List<String>?>("favorites", null) }
     val orbit = (d["orbit"] as? JsonArray)?.mapNotNull { el -> runCatching { json.decodeFromJsonElement<OrbitApp>(el) }.getOrNull() }
     val icons = (d["orbitIcons"] as? JsonObject)?.let { d.or<Map<String, String>?>("orbitIcons", null) }.orEmpty()
-    return IdentityRestore(fair, fav, orbit, icons)
+    return IdentityRestore(fair, fav, orbit, icons, tokensRestored = tokensRestored, hasEncryptedTokens = encEl != null)
 }
 
 /** The identity fields, read leniently one by one: shared by backup import and the web carry-over fallback. */
@@ -248,10 +283,12 @@ fun mergeIdentity(d: JsonObject, c: Settings): Settings {
         lastLeaderboardSubmissionTime = d.or("lastLeaderboardSubmissionTime", c.lastLeaderboardSubmissionTime),
         isLegend = d.or("isLegend", c.isLegend), isContributor = d.or("isContributor", c.isContributor), isDevUnlocked = d.or("isDevUnlocked", c.isDevUnlocked),
         theme = d.or("theme", c.theme), palette = d.or("palette", c.palette), appFont = d.or("appFont", c.appFont), fontScale = d.or("fontScale", c.fontScale).takeIf { it.isFinite() }?.coerceIn(0.80f, 1.35f) ?: c.fontScale, customFonts = d.or("customFonts", c.customFonts), customPalettes = d.or("customPalettes", c.customPalettes),
-        storeLayout = d.or("storeLayout", c.storeLayout), isOled = d.or("isOled", c.isOled), hiddenTabs = d.or("hiddenTabs", c.hiddenTabs),
+        storeLayout = d.or("storeLayout", c.storeLayout), isOled = d.or("isOled", c.isOled),
+        systemDarkTheme = d.or("systemDarkTheme", c.systemDarkTheme).let { if (it in Settings.SYSTEM_DARK_THEMES) it else "dark" },
+        hiddenTabs = d.or("hiddenTabs", c.hiddenTabs),
         disableAnimations = d.or("disableAnimations", c.disableAnimations), compactMode = d.or("compactMode", c.compactMode), showAppAbout = d.or("showAppAbout", c.showAppAbout),
         bottomNavScale = d.or("bottomNavScale", c.bottomNavScale).takeIf { it.isFinite() } ?: c.bottomNavScale,
-        highRefreshRate = d.or("highRefreshRate", c.highRefreshRate), immersive = d.or("immersive", c.immersive), perfMode = d.or("perfMode", c.perfMode), pullToRefreshCharacter = d.or("pullToRefreshCharacter", c.pullToRefreshCharacter),
+        highRefreshRate = d.or("highRefreshRate", c.highRefreshRate), immersive = d.or("immersive", c.immersive), showDetailBackArrow = d.or("showDetailBackArrow", c.showDetailBackArrow), perfMode = d.or("perfMode", c.perfMode), pullToRefreshCharacter = d.or("pullToRefreshCharacter", c.pullToRefreshCharacter),
         hapticEnabled = d.or("hapticEnabled", c.hapticEnabled), glassEffect = d.or("glassEffect", c.glassEffect),
         aiSounds = d.or("aiSounds", c.aiSounds), soundEnabled = d.or("soundEnabled", c.soundEnabled), autoCleanCache = d.or("autoCleanCache", c.autoCleanCache),
         soundVolume = d.or("soundVolume", c.soundVolume).takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: c.soundVolume,
@@ -266,12 +303,15 @@ fun mergeIdentity(d: JsonObject, c: Settings): Settings {
         soundUninstall = d.or("soundUninstall", c.soundUninstall), soundVolumeAdjust = d.or("soundVolumeAdjust", c.soundVolumeAdjust),
         soundRecommendedScroll = d.or("soundRecommendedScroll", c.soundRecommendedScroll), soundCardRowScroll = d.or("soundCardRowScroll", c.soundCardRowScroll),
         quickTiles = d.or("quickTiles", c.quickTiles), settingsOrder = d.or("settingsOrder", c.settingsOrder),
-        autoUpdateEnabled = d.or("autoUpdateEnabled", c.autoUpdateEnabled), autoInstall = d.or("autoInstall", c.autoInstall),
+        autoUpdateEnabled = d.or("autoUpdateEnabled", c.autoUpdateEnabled),
+        autoUpdateScope = d.or("autoUpdateScope", c.autoUpdateScope).let { if (it in Settings.AUTO_UPDATE_SCOPES) it else "both" },
+        autoInstall = d.or("autoInstall", c.autoInstall),
         wifiOnly = d.or("wifiOnly", c.wifiOnly), autoWifiOnly = d.or("autoWifiOnly", c.autoWifiOnly),
         autoSkip = d.or("autoSkip", c.autoSkip), checkEveryMin = d.or("checkEveryMin", c.checkEveryMin),
         stableOnly = restoredStable,
         includePreReleases = restoredPre, orbitIncludePre = d.or("orbitIncludePre", c.orbitIncludePre), storeBeta = d.or("storeBeta", c.storeBeta),
         orbitSort = d.or("orbitSort", c.orbitSort), orbitMinAgeDays = d.or("orbitMinAgeDays", c.orbitMinAgeDays),
+        maxDownloads = d.or("maxDownloads", c.maxDownloads).coerceIn(MAX_DOWNLOADS),
         seenOrbitHello = d.or("seenOrbitHello", c.seenOrbitHello), orbitSharePromptAt = d.or("orbitSharePromptAt", c.orbitSharePromptAt),
         deleteApk = d.or("deleteApk", c.deleteApk),
         useShizuku = d.or("useShizuku", c.useShizuku), installCurrentUserOnly = d.or("installCurrentUserOnly", c.installCurrentUserOnly), installerPreference = d.or("installerPreference", c.installerPreference),
@@ -287,6 +327,8 @@ fun mergeIdentity(d: JsonObject, c: Settings): Settings {
         defaultDock = d.or("defaultDock", c.defaultDock).coerceIn(1, 2),
         dock1Tabs = d.or("dock1Tabs", c.dock1Tabs),
         dock2Tabs = d.or("dock2Tabs", c.dock2Tabs),
+        dockStyle = d.or("dockStyle", c.dockStyle).let { if (it == "flat") "flat" else "stacked" },
+        dockAction = d.or("dockAction", c.dockAction).let { if (it in Settings.DOCK_ACTIONS) it else "none" },
         monthlyWrapped = d.or("monthlyWrapped", c.monthlyWrapped),
         wrappedSnapshotInitialized = d.or("wrappedSnapshotInitialized", c.wrappedSnapshotInitialized),
         wrappedSnapshotBadges = d.or("wrappedSnapshotBadges", c.wrappedSnapshotBadges),
@@ -426,7 +468,7 @@ private fun Selectable(selected: Boolean, title: String, meta: String? = null, o
 @Composable
 private fun Spinner(shape: RoundedPolygon, color: Color, size: androidx.compose.ui.unit.Dp, modifier: Modifier = Modifier, periodMs: Int = 24_000) {
     val still = LocalS.current.calm
-    val turn = if (still) 0f else rememberInfiniteTransition(label = "spin").animateFloat(0f, 360f, infiniteRepeatable(tween(periodMs, easing = LinearEasing)), label = "a").value
+    val turn by if (still) remember { mutableFloatStateOf(0f) } else rememberInfiniteTransition(label = "spin").animateFloat(0f, 360f, infiniteRepeatable(tween(periodMs, easing = LinearEasing)), label = "a")
     Box(modifier.size(size).graphicsLayer { rotationZ = turn }.background(color, shape.toShape()))
 }
 
@@ -489,20 +531,136 @@ fun SettingsScreen(vm: MainViewModel) {
                 onBack = ::back) {
                 when (m) {
                     "identity" -> {
+                        var exportPrompt by remember { mutableStateOf(false) }
+                        var exportPass by remember { mutableStateOf("") }
+                        var exportShow by remember { mutableStateOf(false) }
+                        var pendingRestoreRaw by remember { mutableStateOf<String?>(null) }
+                        var restorePass by remember { mutableStateOf("") }
+                        var restoreShow by remember { mutableStateOf(false) }
+                        var restoreErr by remember { mutableStateOf("") }
+                        val saving = remember { mutableStateOf(BackupPhase.IDLE) }
+                        fun runExport(pass: String?) {
+                            scope.backupRun(saving, vm) {
+                                withContext(Dispatchers.IO) {
+                                    val snapOrbit = vm.d.orbit; val snapFavs = vm.d.favorites; val snapSet = vm.s
+                                    val exported = identityExport(snapSet, snapFavs, System.currentTimeMillis(), snapOrbit, packOrbitIcons(ctx, snapOrbit), tokenPassphrase = pass)
+                                    runCatching { vm.tracker.saveFile(exported, "orion_identity_${System.currentTimeMillis()}.osf") }
+                                        .onSuccess {
+                                            importStatus = ctx.getString(
+                                                if (!pass.isNullOrBlank() && TokenVault.hasTokens(snapSet)) R.string.settings_backup_saved_encrypted_tokens
+                                                else R.string.settings_backup_saved_orbit
+                                            ) to "success"
+                                        }
+                                        .onFailure { importStatus = ctx.getString(R.string.settings_export_failed, it.message) to "error" }.isSuccess
+                                }
+                            }
+                        }
+                        suspend fun finishRestore(raw: String, pass: String?): Boolean {
+                            return try {
+                                val res = identityImport(raw, vm.s, tokenPassphrase = pass)
+                                val restoredOrbit = res.orbit?.let { list -> withContext(Dispatchers.IO) { unpackOrbitIcons(ctx, list, res.orbitIcons) } }
+                                vm.set { res.settings }
+                                vm.upd { cur -> cur.copy(favorites = res.favorites ?: cur.favorites, orbit = restoredOrbit ?: cur.orbit) }
+                                vm.onIdentityRestored(restoredOrbit != null)
+                                importStatus = ctx.getString(
+                                    if (res.tokensRestored) R.string.settings_identity_restored_with_tokens
+                                    else R.string.settings_identity_restored_successfully
+                                ) to "success"
+                                vm.haptic(H.SUCCESS)
+                                pendingRestoreRaw = null; restorePass = ""; restoreErr = ""
+                                delay(1500); vm.reload()
+                                true
+                            } catch (e: IdentityError) {
+                                if (pendingRestoreRaw != null && e.resId == R.string.settings_backup_wrong_passphrase) {
+                                    restoreErr = ctx.getString(e.resId)
+                                } else {
+                                    importStatus = ctx.getString(e.resId) to "error"
+                                    pendingRestoreRaw = null
+                                }
+                                vm.haptic(H.ERROR)
+                                false
+                            } catch (_: Exception) {
+                                importStatus = ctx.getString(R.string.settings_corrupt_or_incompatible_save_file) to "error"
+                                pendingRestoreRaw = null
+                                vm.haptic(H.ERROR)
+                                false
+                            }
+                        }
+                        if (exportPrompt) AlertDialog(
+                            onDismissRequest = { exportPrompt = false; exportPass = "" },
+                            icon = { Icon(Sym.Lock, null) },
+                            title = { Text(stringResource(R.string.settings_encrypt_tokens_title)) },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Text(stringResource(R.string.settings_encrypt_tokens_desc), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    OutlinedTextField(
+                                        value = exportPass,
+                                        onValueChange = { exportPass = it },
+                                        label = { Text(stringResource(R.string.settings_backup_passphrase_label)) },
+                                        singleLine = true,
+                                        shape = RoundedCornerShape(16.dp),
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                                        visualTransformation = if (exportShow) VisualTransformation.None else PasswordVisualTransformation(),
+                                        trailingIcon = { IconButton({ exportShow = !exportShow }) { Icon(if (exportShow) Sym.VisibilityOff else Sym.Visibility, null) } },
+                                    )
+                                }
+                            },
+                            confirmButton = {
+                                Button({
+                                    val p = exportPass
+                                    exportPrompt = false; exportPass = ""
+                                    runExport(p)
+                                }, enabled = exportPass.isNotBlank(), shapes = ButtonDefaults.shapes()) {
+                                    Text(stringResource(R.string.settings_encrypt_and_backup))
+                                }
+                            },
+                            dismissButton = {
+                                TextButton({
+                                    exportPrompt = false; exportPass = ""
+                                    runExport(null)
+                                }) { Text(stringResource(R.string.settings_backup_without_tokens)) }
+                            },
+                        )
+                        pendingRestoreRaw?.let { raw ->
+                            AlertDialog(
+                                onDismissRequest = { pendingRestoreRaw = null; restorePass = ""; restoreErr = "" },
+                                icon = { Icon(Sym.LockOpen, null) },
+                                title = { Text(stringResource(R.string.settings_unlock_tokens_title)) },
+                                text = {
+                                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        Text(stringResource(R.string.settings_unlock_tokens_desc), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        OutlinedTextField(
+                                            value = restorePass,
+                                            onValueChange = { restorePass = it; restoreErr = "" },
+                                            label = { Text(stringResource(R.string.settings_backup_passphrase_label)) },
+                                            singleLine = true,
+                                            isError = restoreErr.isNotEmpty(),
+                                            supportingText = if (restoreErr.isNotEmpty()) ({ Text(restoreErr) }) else null,
+                                            shape = RoundedCornerShape(16.dp),
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                                            visualTransformation = if (restoreShow) VisualTransformation.None else PasswordVisualTransformation(),
+                                            trailingIcon = { IconButton({ restoreShow = !restoreShow }) { Icon(if (restoreShow) Sym.VisibilityOff else Sym.Visibility, null) } },
+                                        )
+                                    }
+                                },
+                                confirmButton = {
+                                    Button({ scope.launch { finishRestore(raw, restorePass) } }, enabled = restorePass.isNotBlank(), shapes = ButtonDefaults.shapes()) {
+                                        Text(stringResource(R.string.settings_unlock_and_restore))
+                                    }
+                                },
+                                dismissButton = {
+                                    TextButton({ scope.launch { finishRestore(raw, null) } }) {
+                                        Text(stringResource(R.string.settings_restore_without_tokens))
+                                    }
+                                },
+                            )
+                        }
                         Section(stringResource(R.string.settings_your_data_stays_here)) {
                             InfoCard(stringResource(R.string.settings_data_stays_desc_30), stringResource(R.string.settings_orion_is_serverless), Sym.CloudOff)
                         }
                         Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            val saving = remember { mutableStateOf(BackupPhase.IDLE) }
                             Button({
-                                scope.backupRun(saving, vm) {
-                                    withContext(Dispatchers.IO) {
-                                        val snapOrbit = vm.d.orbit; val snapFavs = vm.d.favorites; val snapSet = vm.s
-                                        runCatching { vm.tracker.saveFile(identityExport(snapSet, snapFavs, System.currentTimeMillis(), snapOrbit, packOrbitIcons(ctx, snapOrbit)), "orion_identity_${System.currentTimeMillis()}.osf") }
-                                            .onSuccess { importStatus = ctx.getString(R.string.settings_backup_saved_orbit) to "success" }
-                                            .onFailure { importStatus = ctx.getString(R.string.settings_export_failed, it.message) to "error" }.isSuccess
-                                    }
-                                }
+                                if (TokenVault.hasTokens(vm.s)) exportPrompt = true else runExport(null)
                             }, modifier = Modifier.weight(1f).heightIn(min = 64.dp), shapes = ButtonDefaults.shapes()) {
                                 BackupGlyph(saving.value, 32.dp, MaterialTheme.colorScheme.onPrimary); Spacer(Modifier.width(8.dp))
                                 AnimatedContent(saving.value, transitionSpec = { (slideInVertically { it / 2 } + fadeIn()) togetherWith (slideOutVertically { -it / 2 } + fadeOut()) }, label = "save") { p ->
@@ -515,17 +673,17 @@ fun SettingsScreen(vm: MainViewModel) {
                             FilledTonalButton({
                                 scope.launch {
                                     val uri = pickDocument(arrayOf("*/*")) ?: return@launch
-                                    try {
-                                        val raw = withContext(Dispatchers.IO) { ctx.contentResolver.openInputStream(uri)!!.use { it.readBytes().decodeToString() } }
-                                        val res = identityImport(raw, vm.s)
-                                        val restoredOrbit = res.orbit?.let { list -> withContext(Dispatchers.IO) { unpackOrbitIcons(ctx, list, res.orbitIcons) } }
-                                        vm.set { res.settings }
-                                        vm.upd { cur -> cur.copy(favorites = res.favorites ?: cur.favorites, orbit = restoredOrbit ?: cur.orbit) }
-                                        vm.onIdentityRestored(restoredOrbit != null)
-                                        importStatus = ctx.getString(R.string.settings_identity_restored_successfully) to "success"; vm.haptic(H.SUCCESS)
-                                        delay(1500); vm.reload()
-                                    } catch (e: IdentityError) { importStatus = ctx.getString(e.resId) to "error"; vm.haptic(H.ERROR) }
-                                    catch (_: Exception) { importStatus = ctx.getString(R.string.settings_corrupt_or_incompatible_save_file) to "error"; vm.haptic(H.ERROR) }
+                                    val raw = runCatching { withContext(Dispatchers.IO) { ctx.contentResolver.openInputStream(uri)!!.use { it.readBytes().decodeToString() } } }.getOrNull()
+                                    if (raw == null) {
+                                        importStatus = ctx.getString(R.string.settings_corrupt_or_incompatible_save_file) to "error"
+                                        vm.haptic(H.ERROR)
+                                        return@launch
+                                    }
+                                    if (identityHasEncryptedTokens(raw)) {
+                                        restorePass = ""; restoreErr = ""; pendingRestoreRaw = raw
+                                    } else {
+                                        finishRestore(raw, null)
+                                    }
                                 }
                             }, modifier = Modifier.weight(1f).heightIn(min = 64.dp), shapes = ButtonDefaults.shapes()) {
                                 Icon(Sym.FileDownload, null); Spacer(Modifier.width(8.dp)); Column { Text(stringResource(R.string.xtra_restore), fontWeight = FontWeight.Bold); Text(stringResource(R.string.settings_import_a_save), style = MaterialTheme.typography.labelSmall) }
@@ -543,6 +701,37 @@ fun SettingsScreen(vm: MainViewModel) {
                     "network" -> Section(stringResource(R.string.settings_downloads)) {
                         Toggle(Sym.Wifi, stringResource(R.string.guide_wi_fi_only), stringResource(R.string.settings_skip_downloads_on_cellular_data), s.wifiOnly) { vm.set { it.copy(wifiOnly = !it.wifiOnly) } }
                         Toggle(Sym.Autorenew, stringResource(R.string.settings_auto_update_apps), stringResource(R.string.settings_auto_update_apps_desc_30), s.autoUpdateEnabled) { vm.set { it.copy(autoUpdateEnabled = !it.autoUpdateEnabled) } }
+                        AnimatedVisibility(s.autoUpdateEnabled) {
+                            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(4.dp)).background(MaterialTheme.colorScheme.surfaceContainer).padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(stringResource(R.string.settings_auto_update_scope_title), style = MaterialTheme.typography.titleSmallEmphasized)
+                                val scopes = listOf(
+                                    "both" to R.string.settings_auto_scope_both,
+                                    "library" to R.string.settings_auto_scope_library,
+                                    "orbit" to R.string.settings_auto_scope_orbit,
+                                )
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween)) {
+                                    scopes.forEachIndexed { idx, (id, lblRes) ->
+                                        ToggleButton(
+                                            s.autoUpdateScope == id,
+                                            { vm.haptic(H.SELECTION); vm.set { it.copy(autoUpdateScope = id) } },
+                                            Modifier.weight(1f),
+                                            shapes = when (idx) {
+                                                0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
+                                                scopes.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
+                                                else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 6.dp),
+                                        ) { Text(stringResource(lblRes), maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                                    }
+                                }
+                                val descRes = when (s.autoUpdateScope) {
+                                    "library" -> R.string.settings_auto_scope_desc_library
+                                    "orbit" -> R.string.settings_auto_scope_desc_orbit
+                                    else -> R.string.settings_auto_scope_desc_both
+                                }
+                                Text(stringResource(descRes), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
                         Toggle(Sym.Wifi, stringResource(R.string.settings_auto_update_wifi_only), stringResource(R.string.settings_auto_update_wifi_only_desc), s.autoWifiOnly) { vm.set { it.copy(autoWifiOnly = !it.autoWifiOnly) } }
                         InfoCard(stringResource(R.string.settings_auto_update_infocard))
                         var checkMenu by remember { mutableStateOf(false) }
@@ -577,6 +766,9 @@ fun SettingsScreen(vm: MainViewModel) {
                         val lockDesc = if (s.lockVariant && s.preferredVariant.isNotEmpty()) stringResource(R.string.settings_lock_variant_active, s.preferredVariant) else stringResource(R.string.settings_lock_variant_idle)
                         Toggle(Sym.Lock, stringResource(R.string.settings_lock_preferred_variant), lockDesc, s.lockVariant) {
                             vm.set { it.copy(lockVariant = !it.lockVariant, preferredVariant = if (it.lockVariant) "" else it.preferredVariant) }
+                        }
+                        Toggle(Sym.Security, stringResource(R.string.settings_skip_vt_warnings), stringResource(R.string.settings_skip_vt_warnings_desc), s.skipVtModWarnings) {
+                            vm.set { it.copy(skipVtModWarnings = !it.skipVtModWarnings) }
                         }
                         Toggle(Sym.FilterList, stringResource(R.string.new_skip_apps_from_other_stores), stringResource(R.string.new_apps_installed_by_play_store_or_another), s.skipOtherStores) {
                             vm.set { it.copy(skipOtherStores = !it.skipOtherStores) }
@@ -761,6 +953,7 @@ fun SettingsScreen(vm: MainViewModel) {
                             Toggle(Sym.MotionPhotosOff, stringResource(R.string.guide_disable_animations), stringResource(R.string.settings_every_transition_snaps_instantly), s.disableAnimations) { vm.set { it.copy(disableAnimations = !it.disableAnimations) } }
                             Toggle(Sym.BlurOn, stringResource(R.string.guide_glass_dock), stringResource(R.string.settings_slightly_translucent_floating_navigation), s.glassEffect) { vm.set { it.copy(glassEffect = !it.glassEffect) } }
                             Toggle(Sym.OpenInFull, stringResource(R.string.settings_full_screen), stringResource(R.string.settings_hide_the_status_bar_while_orion_is_open), s.immersive) { vm.set { it.copy(immersive = !it.immersive) } }
+                            Toggle(Sym.ArrowBack, stringResource(R.string.settings_detail_back_arrow), stringResource(R.string.settings_detail_back_arrow_desc), s.showDetailBackArrow) { vm.set { it.copy(showDetailBackArrow = !it.showDetailBackArrow) } }
                             Toggle(Sym.Compress, stringResource(R.string.guide_compact_mode), stringResource(R.string.settings_smaller_rows_with_denser_spacing), s.compactMode) { vm.set { it.copy(compactMode = !it.compactMode) } }
                         }
                         if (!Device.isTv) IconPicker(vm, s)
@@ -800,6 +993,67 @@ fun SettingsScreen(vm: MainViewModel) {
                                 }
                             }
                             InfoCard(stringResource(R.string.settings_wait_offer_info))
+                        }
+                        Section(stringResource(R.string.settings_downloads)) {
+                            val cs = MaterialTheme.colorScheme
+                            val ty = MaterialTheme.typography
+                            val (badgeBg, badgeFg) = tonal(LocalAccent.current)
+                            val count = s.maxDownloads.coerceIn(MAX_DOWNLOADS.first, MAX_DOWNLOADS.last)
+                            Column(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(cs.surfaceContainer)
+                                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                            ) {
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    TonalIcon(Sym.Download, LocalAccent.current)
+                                    Spacer(Modifier.width(16.dp))
+                                    Text(
+                                        stringResource(R.string.settings_max_downloads),
+                                        style = ty.titleMedium,
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Spacer(Modifier.width(12.dp))
+                                    Surface(shape = Pill, color = badgeBg, contentColor = badgeFg) {
+                                        Text(
+                                            count.toString(),
+                                            Modifier.widthIn(min = 38.dp).padding(horizontal = 12.dp, vertical = 4.dp),
+                                            style = ty.labelLargeEmphasized.copy(fontFeatureSettings = "tnum"),
+                                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.height(10.dp))
+                                Slider(
+                                    value = (count - MAX_DOWNLOADS.first).toFloat(),
+                                    onValueChange = { v ->
+                                        val n = (v.roundToInt() + MAX_DOWNLOADS.first).coerceIn(MAX_DOWNLOADS.first, MAX_DOWNLOADS.last)
+                                        if (n != vm.s.maxDownloads) { vm.set { it.copy(maxDownloads = n) }; vm.sound(SoundEvent.DIAL_TICK) }
+                                    },
+                                    valueRange = 0f..(MAX_DOWNLOADS.last - MAX_DOWNLOADS.first).toFloat(),
+                                    steps = (MAX_DOWNLOADS.last - MAX_DOWNLOADS.first - 1).coerceAtLeast(0),
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        MAX_DOWNLOADS.first.toString(),
+                                        Modifier.weight(1f),
+                                        style = ty.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                        color = cs.onSurfaceVariant,
+                                    )
+                                    Text(
+                                        MAX_DOWNLOADS.last.toString(),
+                                        style = ty.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                        color = cs.onSurfaceVariant,
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.End,
+                                    )
+                                }
+                            }
+                            InfoCard(stringResource(R.string.settings_max_downloads_info))
                         }
                         Section(stringResource(R.string.xtra_sources)) {
                             val tokenCount = listOf(s.githubToken, s.gitlabToken, s.codebergToken).count { it.isNotBlank() } + s.repoTokens.size
@@ -899,6 +1153,7 @@ fun SettingsScreen(vm: MainViewModel) {
                                 }
                             }
                         }
+                        DockActionPicker(vm, s)
                         Section(stringResource(R.string.settings_navigation_tabs)) {
                             listOf(
                                 Triple("android", "Apps", stringResource(R.string.settings_android_apps)),
@@ -1483,10 +1738,16 @@ fun DownloadsSheet(vm: MainViewModel, onDismiss: () -> Unit) = OrionSheet(onDism
                 SegmentedListItem({ a?.let { open(it.id) } }, ListItemDefaults.segmentedShapes(idx, rows), colors = colors,
                     leadingContent = { a?.let { AppIcon(it, 44.dp) } ?: TonalIcon(Sym.Inventory, Safe) }, supportingContent = { Text(stringResource(R.string.logic_ready_to_install)) },
                     trailingContent = {
-                        if (vm.installingId == id) IconButton({ vm.installingId = null }) { Icon(Sym.Close, stringResource(R.string.settings_stop_waiting)) }
-                        else Button({
-                            if (a == null) vm.toast(ctx.getString(R.string.settings_download_unlinked)) else vm.installFile(a, file)
-                        }, shapes = ButtonDefaults.shapes(), contentPadding = ButtonDefaults.SmallContentPadding) { Text(stringResource(R.string.common_install)) }
+                        when {
+                            vm.installingId == id -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                LoadingIndicator(Modifier.size(28.dp))
+                                IconButton({ vm.installingId = null }) { Icon(Sym.Close, stringResource(R.string.settings_stop_waiting)) }
+                            }
+                            vm.scanningId == id -> LoadingIndicator(Modifier.size(28.dp))
+                            else -> Button({
+                                if (a == null) vm.toast(ctx.getString(R.string.settings_download_unlinked)) else vm.installFile(a, file)
+                            }, shapes = ButtonDefaults.shapes(), contentPadding = ButtonDefaults.SmallContentPadding) { Text(stringResource(R.string.common_install)) }
+                        }
                     }) { Text(a?.name ?: id, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis) }
             }
             itemsIndexed(activeList, key = { _, id -> "active-$id" }) { idx, id ->
@@ -1496,7 +1757,7 @@ fun DownloadsSheet(vm: MainViewModel, onDismiss: () -> Unit) = OrionSheet(onDism
                     leadingContent = { a?.let { AppIcon(it, 44.dp) } ?: TonalIcon(Sym.Downloading, Blue) },
                     supportingContent = {
                         Column {
-                            Text(if (p > 0f) stringResource(R.string.common_downloading, p.roundToInt()) else stringResource(R.string.common_starting_download))
+                            Text(downloadLine(id, p))
                             if (p <= 0f) LinearWavyProgressIndicator(Modifier.fillMaxWidth().padding(top = 6.dp)) else LinearWavyProgressIndicator({ p / 100f }, Modifier.fillMaxWidth().padding(top = 6.dp))
                         }
                     },
@@ -1506,10 +1767,39 @@ fun DownloadsSheet(vm: MainViewModel, onDismiss: () -> Unit) = OrionSheet(onDism
             }
             itemsIndexed(updates, key = { _, a -> "upd-${a.id}" }) { idx, a ->
                 val offered = offeredVersions[a.id].orEmpty()
-                SegmentedListItem({ open(a.id) }, ListItemDefaults.segmentedShapes(ready + active + idx, rows), colors = colors,
-                    leadingContent = { AppIcon(a, 44.dp) }, supportingContent = { Text(s.installedVersions[a.id]?.takeIf { it.isNotEmpty() }?.let { stringResource(R.string.settings_update_from_to_v, it.removePrefix("v"), offered) } ?: stringResource(R.string.settings_update_to_v, offered), maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    trailingContent = { FilledTonalButton({ vm.download(a) }, shapes = ButtonDefaults.shapes(), contentPadding = ButtonDefaults.SmallContentPadding) { Text(stringResource(R.string.common_update)) } }) {
-                    Text(a.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                // The same transition text the app page and My Apps use, so a rebuild that keeps its version name shows the two release dates
+                val build = s.installedBuilds[a.id]
+                val (devArch, devAbis) = remember { vm.tracker.deviceArch() }
+                val target = resolveTargetVariant(a, s.streamFor(a), build?.variantKey, s, devArch, devAbis)
+                val offerDate = target.releaseDate.ifBlank { target.option?.date.orEmpty() }
+                val bundledNotes = remember(target, a) {
+                    target.option?.notes?.takeIf { it.isNotBlank() } ?: a.releaseNotes?.takeIf { it.isNotBlank() }
+                }
+                var showNotes by remember(a.id) { mutableStateOf(false) }
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    SegmentedListItem({ open(a.id) }, ListItemDefaults.segmentedShapes(ready + active + idx, rows), colors = colors,
+                        leadingContent = { AppIcon(a, 44.dp) },
+                        supportingContent = {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(s.installedVersions[a.id]?.takeIf { it.isNotEmpty() }?.let { formatUpdateTransition(it, offered, build, offerDate) } ?: stringResource(R.string.settings_update_to_v, offered))
+                                if (bundledNotes != null) {
+                                    Text(
+                                        stringResource(if (showNotes) R.string.detail_show_less else R.string.settings_show_changelog),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.clickable { showNotes = !showNotes; vm.haptic(H.LIGHT) },
+                                    )
+                                }
+                            }
+                        },
+                        trailingContent = { FilledTonalButton({ vm.download(a) }, shapes = ButtonDefaults.shapes(), contentPadding = ButtonDefaults.SmallContentPadding) { Text(stringResource(R.string.common_update)) } }) {
+                        Text(a.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    AnimatedVisibility(showNotes && bundledNotes != null) {
+                        Surface(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp), shape = RoundedCornerShape(16.dp), color = cs.surfaceContainer) {
+                            Text(notesText(bundledNotes.orEmpty()), Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall, color = cs.onSurface)
+                        }
+                    }
                 }
             }
             if (silent && ready > 1) item("cta-install-all") { CtaButton(stringResource(R.string.settings_install_all, ready), vm::batchInstall, Modifier.padding(top = 12.dp), Sym.Bolt) }
@@ -1594,7 +1884,7 @@ private fun ThemePicker(vm: MainViewModel, s: Settings) {
         Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(4.dp)).background(MaterialTheme.colorScheme.surfaceContainer).padding(12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             val sysDark = androidx.compose.foundation.isSystemInDarkTheme()
             listOf("system" to stringResource(R.string.common_system), "light" to stringResource(R.string.common_light), "dusk" to stringResource(R.string.common_dusk), "dark" to stringResource(R.string.common_dark), "oled" to stringResource(R.string.common_oled)).forEach { (t, label) ->
-                val p = previewScheme(if (t == "system") if (sysDark) "dark" else "light" else t, s.palette, s.customPalettes); val on = if (t == "system") s.theme == "system" && !s.isOled else current == t
+                val p = previewScheme(if (t == "system") if (sysDark) s.systemDarkTheme else "light" else t, s.palette, s.customPalettes); val on = if (t == "system") s.theme == "system" && !s.isOled else current == t
                 val at = remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
                 val r by animateDpAsState(if (on) 24.dp else 14.dp, MaterialTheme.motionScheme.fastSpatialSpec(), label = "r")
                 val ring by animateDpAsState(if (on) 3.dp else 0.dp, MaterialTheme.motionScheme.fastSpatialSpec(), label = "ring")
@@ -1620,6 +1910,32 @@ private fun ThemePicker(vm: MainViewModel, s: Settings) {
                     Text(label, Modifier.padding(top = 8.dp), style = if (on) MaterialTheme.typography.labelLargeEmphasized else MaterialTheme.typography.labelLarge,
                         color = if (on) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
                 }
+            }
+        }
+        AnimatedVisibility(s.theme == "system" && !s.isOled) {
+            Column(Modifier.fillMaxWidth().padding(top = 2.dp).clip(RoundedCornerShape(4.dp)).background(MaterialTheme.colorScheme.surfaceContainer).padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(stringResource(R.string.settings_system_dark_theme_title), style = MaterialTheme.typography.titleSmallEmphasized)
+                val darkOpts = listOf(
+                    "dark" to R.string.common_dark,
+                    "dusk" to R.string.common_dusk,
+                    "oled" to R.string.common_oled,
+                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween)) {
+                    darkOpts.forEachIndexed { idx, (id, lblRes) ->
+                        ToggleButton(
+                            s.systemDarkTheme == id,
+                            { vm.haptic(H.SELECTION); vm.set { it.copy(systemDarkTheme = id) } },
+                            Modifier.weight(1f),
+                            shapes = when (idx) {
+                                0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
+                                darkOpts.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
+                                else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
+                            },
+                            contentPadding = PaddingValues(horizontal = 6.dp),
+                        ) { Text(stringResource(lblRes), maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    }
+                }
+                Text(stringResource(R.string.settings_system_dark_theme_desc), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }
@@ -1701,6 +2017,103 @@ private fun DockPosition(vm: MainViewModel, s: Settings) = Section(stringResourc
         }
         Text(stringResource(R.string.settings_big_screen_navigation_desc),
             Modifier.padding(top = 10.dp), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+    }
+}
+
+/** Single optional circular shortcut placed directly after the floating dock, with live mini preview. */
+@Composable
+private fun DockActionPicker(vm: MainViewModel, s: Settings) = Section(stringResource(R.string.settings_dock_shortcut_title)) {
+    val cs = MaterialTheme.colorScheme
+    val cur = s.dockAction.takeIf { it in Settings.DOCK_ACTIONS } ?: "none"
+    val choices = listOf(
+        Triple("none", Sym.Block, R.string.settings_dock_shortcut_none to R.string.settings_dock_shortcut_none_desc),
+        Triple("search", Sym.Search, R.string.quick_action_search to R.string.settings_dock_shortcut_search_desc),
+        Triple("submit", Sym.Add, R.string.store_submit_app to R.string.settings_dock_shortcut_submit_desc),
+        Triple("downloads", Sym.Downloading, R.string.settings_downloads to R.string.settings_dock_shortcut_downloads_desc),
+        Triple("orbit_add", Sym.Orbit, R.string.orbit_add_to_orbit to R.string.settings_dock_shortcut_orbit_desc),
+        Triple("settings", Sym.Settings, R.string.root_settings to R.string.settings_dock_shortcut_settings_desc),
+        Triple("profile", Sym.Person, R.string.root_profile to R.string.settings_dock_shortcut_profile_desc),
+    )
+    val selected = choices.firstOrNull { it.first == cur } ?: choices.first()
+    val profile = s.userProfile
+    val previewAvatarUrl = profile?.avatarUrl?.ifEmpty { null } ?: profile?.avatarId?.let { id -> CHARACTERS.firstOrNull { it.id == id }?.url }
+    // Live mini preview: dock pill + single circle right after it
+    Surface(
+        Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 4.dp, bottomEnd = 4.dp),
+        color = cs.surfaceContainerHigh,
+    ) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 18.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Surface(shape = Pill, color = cs.surfaceContainerLowest, shadowElevation = 2.dp) {
+                    Row(Modifier.padding(horizontal = 8.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.size(width = 46.dp, height = 30.dp).clip(Pill).background(cs.secondaryContainer), contentAlignment = Alignment.Center) {
+                            Icon(Sym.AndroidFilled, null, Modifier.size(16.dp), tint = cs.onSecondaryContainer)
+                        }
+                        listOf(Sym.DesktopWindows, Sym.Tv, Sym.Code).forEach { ic ->
+                            Box(Modifier.size(30.dp), contentAlignment = Alignment.Center) {
+                                Icon(ic, null, Modifier.size(16.dp), tint = cs.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
+                AnimatedVisibility(
+                    visible = cur != "none",
+                    enter = scaleIn(MaterialTheme.motionScheme.fastSpatialSpec()) + fadeIn(),
+                    exit = scaleOut(MaterialTheme.motionScheme.fastSpatialSpec()) + fadeOut(),
+                ) {
+                    val primaryTone = cur == "submit"
+                    Surface(
+                        Modifier.size(42.dp),
+                        shape = CircleShape,
+                        color = if (primaryTone) cs.primaryContainer else cs.surfaceContainerLowest,
+                        contentColor = if (primaryTone) cs.onPrimaryContainer else cs.onSurface,
+                        shadowElevation = 2.dp,
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            AnimatedContent(cur, label = "dock_preview_ic") { id ->
+                                if (id == "profile") {
+                                    Box(Modifier.size(32.dp).clip(CircleShape).background(cs.secondaryContainer), contentAlignment = Alignment.Center) {
+                                        if (!previewAvatarUrl.isNullOrEmpty()) coil3.compose.AsyncImage(pngAvatar(previewAvatarUrl), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                                        else Text(profile?.name?.firstOrNull()?.uppercase() ?: "U", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Black, color = cs.onSecondaryContainer)
+                                    }
+                                } else {
+                                    val ic = choices.firstOrNull { it.first == id }?.second ?: Sym.Settings
+                                    Icon(ic, null, Modifier.size(20.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Text(stringResource(selected.third.second), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+        }
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
+        choices.forEachIndexed { idx, (id, icon, labels) ->
+            val on = cur == id
+            SegmentedListItem(
+                onClick = { vm.haptic(H.SELECTION); vm.set { it.withDockAction(id) } },
+                shapes = ListItemDefaults.segmentedShapes(idx, choices.size),
+                colors = ListItemDefaults.segmentedColors(
+                    containerColor = if (on) cs.secondaryContainer else cs.surfaceContainer,
+                    contentColor = if (on) cs.onSecondaryContainer else cs.onSurface,
+                    supportingContentColor = if (on) cs.onSecondaryContainer.copy(alpha = 0.8f) else cs.onSurfaceVariant,
+                ),
+                leadingContent = {
+                    Box(
+                        Modifier.size(40.dp).clip(CircleShape).background(if (on) cs.primary else cs.surfaceContainerHigh),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(icon, null, Modifier.size(20.dp), tint = if (on) cs.onPrimary else cs.onSurfaceVariant)
+                    }
+                },
+                trailingContent = { RadioButton(on, null) },
+                supportingContent = { Text(stringResource(labels.second)) },
+            ) {
+                Text(stringResource(labels.first), style = MaterialTheme.typography.titleSmallEmphasized, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
     }
 }
 
@@ -2189,7 +2602,7 @@ private fun IconPicker(vm: MainViewModel, s: Settings) = Section(stringResource(
 
 /** Each dock drawn small, in its own colors and selected-item style. */
 @Composable
-private fun DockPicker(vm: MainViewModel, s: Settings) = Section(stringResource(R.string.settings_dock_style)) {
+private fun DockPicker(vm: MainViewModel, s: Settings) = Section(stringResource(R.string.settings_dock_layout)) {
     val cs = MaterialTheme.colorScheme
     CosmeticRow(DOCKS, s.navDock, 132.dp, { vm.pickCosmetic(it, false) }) { c ->
         val icons = listOf(Sym.AndroidFilled, Sym.DesktopWindows, Sym.GridView, Sym.Code)
@@ -2218,7 +2631,7 @@ private fun DockPicker(vm: MainViewModel, s: Settings) = Section(stringResource(
 @Composable
 private fun DoubleDockSheet(vm: MainViewModel, onDismiss: () -> Unit) = OrionSheet(onDismiss) {
     val s = LocalS.current; val cs = MaterialTheme.colorScheme
-    val (dock1, dock2) = s.resolvedDocks()
+    val (dock1, dock2) = s.activeDocks()
     val meta = remember {
         mapOf(
             "android" to (R.string.root_tab_apps to Sym.Android),
@@ -2265,6 +2678,24 @@ private fun DoubleDockSheet(vm: MainViewModel, onDismiss: () -> Unit) = OrionShe
                     }
                 }
             }
+            Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp), color = cs.surfaceContainerHigh) {
+                Row(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Sym.Layers, null, tint = cs.primary)
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(stringResource(R.string.settings_dock_layout), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(stringResource(R.string.settings_dock_layout_desc), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("stacked" to stringResource(R.string.settings_dock_layout_stacked), "flat" to stringResource(R.string.settings_dock_layout_flat)).forEach { (style, lbl) ->
+                            ToggleButton(s.dockStyle == style, { vm.haptic(H.SELECTION); vm.set { it.copy(dockStyle = style) } }, shapes = ToggleButtonDefaults.shapesFor(ToggleButtonDefaults.size)) {
+                                Text(lbl, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                }
+            }
         }
         @Composable
         fun DockGroup(title: String, keys: List<String>, targetDock: Int) {
@@ -2299,13 +2730,15 @@ private fun DoubleDockSheet(vm: MainViewModel, onDismiss: () -> Unit) = OrionShe
                                         Icon(if (shown) Sym.Visibility else Sym.VisibilityOff, stringResource(if (shown) R.string.settings_dock_hide_tab else R.string.settings_dock_show_tab, label), Modifier.size(18.dp),
                                             tint = if (shown) cs.onSurfaceVariant else cs.outline)
                                     }
-                                    Spacer(Modifier.width(4.dp))
-                                    val dest = if (targetDock == 1) 2 else 1
-                                    FilledTonalButton({
-                                        vm.haptic(H.SELECTION, click = false); vm.sound(SoundEvent.DOCK_SWIPE_UP)
-                                        vm.set { it.moveTabToDock(k, dest) }
-                                    }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp), modifier = Modifier.height(32.dp)) {
-                                        Text(stringResource(R.string.settings_dock_num, dest), style = MaterialTheme.typography.labelMedium)
+                                    if (s.dock2Enabled) {
+                                        Spacer(Modifier.width(4.dp))
+                                        val dest = if (targetDock == 1) 2 else 1
+                                        FilledTonalButton({
+                                            vm.haptic(H.SELECTION, click = false); vm.sound(SoundEvent.DOCK_SWIPE_UP)
+                                            vm.set { it.moveTabToDock(k, dest) }
+                                        }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp), modifier = Modifier.height(32.dp)) {
+                                            Text(stringResource(R.string.settings_dock_num, dest), style = MaterialTheme.typography.labelMedium)
+                                        }
                                     }
                                 }
                             }

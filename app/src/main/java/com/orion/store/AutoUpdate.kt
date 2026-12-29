@@ -101,7 +101,7 @@ object AutoUpdate {
         }
         val (rawArch, abis) = tracker.deviceArch()
         val evalSettings = sNow.copy(installedVersions = live, installSources = liveSources, resolvedPackageNames = liveResolved)
-        val todo = availableUpdates(apps, evalSettings, now, detailedPkgs, rawArch, abis)
+        val todo = filterAutoUpdateApps(availableUpdates(apps, evalSettings, now, detailedPkgs, rawArch, abis), sNow.autoUpdateScope)
             .filter { it.installsHere() && it.id !in sNow.autoSkip && it.id !in Store.data.value.activeDownloads && (liveResolved[it.id] ?: it.packageName) != ctx.packageName }
         val log = mutableListOf<AutoResult>()
         for (app in todo) {
@@ -158,6 +158,7 @@ object AutoUpdate {
         if (!f.exists() || f.length() == 0L) {
             Store.data.update { it.copy(downloadTargets = it.downloadTargets + (app.id to dlMeta)) }
             runCatching { Downloads.start(url, name) }.onFailure { return result(false, ctx.getString(R.string.autoupdate_download_could_not_start)) }
+            Downloads.state.first { it[name]?.queued != true }
             val st = withTimeoutOrNull(20 * 60_000L) { Downloads.state.first { it[name]?.status != DlStatus.RUNNING } }?.get(name)?.status
             Downloads.forget(name)
             if (st != DlStatus.SUCCESSFUL || Downloads.status(name).status != DlStatus.SUCCESSFUL) return result(false, ctx.getString(R.string.autoupdate_download_failed_orion_retries_on_its))

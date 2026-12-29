@@ -96,6 +96,9 @@ fun previousMonthKey(monthKey: String): String? {
 @Serializable data class CustomPalette(val id: String, val name: String, val primary: Int, val secondary: Int? = null, val tertiary: Int? = null, val style: String = "balanced")
 @Serializable data class ForcedSnapshot(val schemaVersion: Int = 1, val targetVersion: String, val downloadFileName: String, val status: String, val downloadCompleted: Boolean, val exported: Boolean)
 
+/** The choices for [Settings.maxDownloads]. A large file uses four connections, so ten downloads already open forty. */
+val MAX_DOWNLOADS = 1..10
+
 @Serializable data class Settings(
     val theme: String = "light",
     val palette: String = "orion",
@@ -105,10 +108,17 @@ fun previousMonthKey(monthKey: String): String? {
     val customPalettes: List<CustomPalette> = emptyList(),
     val storeLayout: String = "modern",
     val isOled: Boolean = false,
+    /** Which dark theme ("dark", "dusk", "oled") applies when [theme] is "system" and Android is in dark mode. */
+    val systemDarkTheme: String = "dark",
     val materialYouEnabled: Boolean = false,
     val hiddenTabs: List<String> = emptyList(),
     val virusTotalApiKey: String = "",
+    val skipVtModWarnings: Boolean = false,
+    val postponedStoreUpdateUntil: Long = 0L,
+    val postponedStoreUpdateFromVersion: String = "",
     val autoUpdateEnabled: Boolean = false,
+    /** Which apps auto-update covers: "library" (My Apps only), "orbit" (Orbit only), or "both". */
+    val autoUpdateScope: String = "both",
     /** With auto-update on, the background job also installs what it downloads, even while Orion is closed. */
     val autoInstall: Boolean = false,
     /** Background update results not yet shown; the next app start reports them, then clears the list. */
@@ -168,7 +178,7 @@ fun previousMonthKey(monthKey: String): String? {
     val highRefreshRate: Boolean = true,
     /** Status bar hidden while Orion is open; a swipe from the top peeks it. */
     val immersive: Boolean = true,
-    val pullToRefreshCharacter: String = "cat",
+    val pullToRefreshCharacter: String = "morph",
     val hapticEnabled: Boolean = true,
     val glassEffect: Boolean = true,
     val isDevUnlocked: Boolean = false,
@@ -203,6 +213,8 @@ fun previousMonthKey(monthKey: String): String? {
     val repoTokens: Map<String, String> = emptyMap(),
     /** Days a new Orbit release waits before it is offered. 0 offers it the day it appears. */
     val orbitMinAgeDays: Int = 0,
+    /** How many downloads run at once, Orbit or not. The others wait for their turn. */
+    val maxDownloads: Int = 3,
     /** How often Orion looks for updates in the background, in minutes. 0 looks only while Orion is open. */
     val checkEveryMin: Int = 360,
     val forcedStoreUpdate: ForcedSnapshot? = null,
@@ -220,6 +232,9 @@ fun previousMonthKey(monthKey: String): String? {
     /** Which listing an app was installed from, keyed by normalized package: `shizu:…` for a Relay install, the catalog id
      *  otherwise. Stored so the decision never has to be re-derived (and re-guessed) after the fact. */
     val installProvenance: Map<String, String> = emptyMap(),
+    /** Catalog apps handed off to Orbit: Orbit entry id to catalog id. The sync leaves the install with the Orbit entry, and
+     *  removing that entry gives it back to the catalog one. */
+    val orbitHandOffs: Map<String, String> = emptyMap(),
     /** Which release wrote the on-disk caches; a mismatch drops them once (see CacheJanitor). */
     val cacheFormat: Int = 0,
     val storedRebuildTrackingVersion: Int = 0,
@@ -305,12 +320,28 @@ fun previousMonthKey(monthKey: String): String? {
     val defaultDock: Int = 1,
     val dock1Tabs: List<String> = emptyList(),
     val dock2Tabs: List<String> = emptyList(),
+    /** How the two docks are drawn: stacked puts the parked dock behind the front one, flat shows only the front dock. */
+    val dockStyle: String = "stacked",
+    /** Optional single circle shortcut after the dock ("none", "search", "submit", "downloads", "orbit_add", "settings", "profile"). */
+    val dockAction: String = "none",
+    /** Optional Back arrow icon in the top bar of app detail pages. System/gesture back always works either way. */
+    val showDetailBackArrow: Boolean = false,
 ) {
     companion object {
         val DEFAULT_DOCK1_TABS = listOf("android", "pc", "tv", "about")
         val DEFAULT_DOCK2_TABS = listOf("orbit", "myapps", "shizu", "magisk")
         val CONFIGURABLE_DOCK_TABS = listOf("android", "pc", "tv", "orbit", "shizu", "magisk", "myapps")
+        val SYSTEM_DARK_THEMES = listOf("dark", "dusk", "oled")
+        val AUTO_UPDATE_SCOPES = listOf("both", "library", "orbit")
+        val DOCK_ACTIONS = listOf("none", "search", "submit", "downloads", "orbit_add", "settings", "profile")
     }
+    fun effectiveTheme(systemDark: Boolean): String = when {
+        theme == "system" && !isOled -> if (systemDark) systemDarkTheme.takeIf { it in SYSTEM_DARK_THEMES } ?: "dark" else "light"
+        isOled -> "oled"
+        else -> theme
+    }
+    fun effectiveOled(systemDark: Boolean): Boolean = effectiveTheme(systemDark) == "oled"
+    fun withDockAction(id: String): Settings = copy(dockAction = if (id in DOCK_ACTIONS) id else "none")
     fun toggleHiddenTab(tab: String): Settings {
         val k = tab.lowercase()
         if (k == "about") return this
@@ -325,6 +356,12 @@ fun previousMonthKey(monthKey: String): String? {
         val d1 = (d1Saved + unassigned.filter { it in DEFAULT_DOCK1_TABS }).distinct() + "about"
         val d2 = (d2Saved + unassigned.filter { it in DEFAULT_DOCK2_TABS }).distinct()
         return d1 to d2
+    }
+    /** Docks as shown on screen. With the second dock off, its tabs fold into Dock 1 while the saved split stays untouched. */
+    fun activeDocks(): Pair<List<String>, List<String>> {
+        val (d1, d2) = resolvedDocks()
+        if (dock2Enabled) return d1 to d2
+        return (d1.filter { it != "about" } + d2 + "about").distinct() to emptyList()
     }
     fun moveTabToDock(tabKey: String, dock: Int): Settings {
         val k = tabKey.lowercase()

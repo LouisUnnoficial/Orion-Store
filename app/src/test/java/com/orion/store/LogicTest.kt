@@ -14,6 +14,24 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LogicTest {
+    @Test fun tvInTheProductNameIsNotATvBuild() {
+        fun variants(name: String, repo: String, vararg files: String): List<AppVariant> = CatalogProcessor.processItem(
+            AppItem(id = repo, name = name, githubRepo = repo),
+            mapOf(repo to listOf(CatalogProcessor.Release("v1.1.2", "v1.1.2", false, "2026-11-09T00:00:00Z", files.map { Triple(it, "https://x/$it", 40L) }))),
+        ).availableVersions.single().variants
+        // "TV" is part of the product name here
+        val own = variants("OwnTV Mobile", "o/own", "OwnTV-Mobile-v1.1.2.apk", "OwnTV-Mobile-x86_64-v1.1.2.apk")
+        assertEquals(2, own.size)
+        assertTrue(own.all { variantFormFactor(it) == FormFactor.PHONE })
+        // A real TV build next to the app name is still one
+        val audify = variants("Audify", "o/audify", "AudifyTV-1.9.6.apk")
+        assertEquals(FormFactor.TV, variantFormFactor(audify.single()))
+        // Variants that were saved before the product field existed keep the file name judgement
+        assertEquals(FormFactor.TV, variantFormFactor(AppVariant(name = "OwnTV-Mobile-v1.1.2.apk")))
+        assertEquals("OwnTV", CatalogProcessor.productTvWords("OwnTV Mobile"))
+        assertEquals("", CatalogProcessor.productTvWords("Foo TV"))
+    }
+
     @Test fun verifierCommands() {
         // Every destructive command must stay scoped to the current user: a bare pm disable/uninstall would hit all users and can brick.
         (listOf(Verifier.DISABLE_CMD, Verifier.UNINSTALL_CMD) + Verifier.RESTORE_CMDS).forEach { assertTrue(it, "--user 0" in it && it.endsWith(Verifier.PKG)) }
@@ -207,6 +225,29 @@ class LogicTest {
             listOf(old),
         ).single()
         assertEquals(99L, replaced.downloadCount)
+    }
+
+    @Test fun installedAppKeepsFreshCatalogFieldsAndLastKnownReleases() {
+        val option = VersionOption("Stable", "1.1.2", "2026-11-01", listOf(AppVariant("Universal", "https://example.com/a.apk", 10_000_000L, "a.apk")), "v1.1.2")
+        val old = AppItem(
+            id = "a", name = "Old name", icon = "https://example.com/old.png", description = "old", screenshots = listOf("https://example.com/old-shot.png"),
+            version = "1.1.2", latestVersion = "1.1.2", size = "9.5 MB", downloadUrl = "https://example.com/a.apk", variants = option.variants,
+            availableVersions = listOf(option), downloadCount = 77, releaseNotes = "notes", stars = 5,
+        )
+        val fresh = AppItem(id = "a", name = "New name", icon = "https://example.com/new.png", description = "new", screenshots = listOf("https://example.com/new-shot.png"), stars = 9)
+        val kept = CatalogProcessor.keepReleaseState(fresh, old)
+        // Catalog fields come from the fresh entry
+        assertEquals("https://example.com/new.png", kept.icon)
+        assertEquals("New name", kept.name); assertEquals("new", kept.description)
+        assertEquals(listOf("https://example.com/new-shot.png"), kept.screenshots)
+        assertEquals(9, kept.stars)
+        // Release state is the last known one
+        assertEquals(old.availableVersions, kept.availableVersions); assertEquals(old.variants, kept.variants)
+        assertEquals("1.1.2", kept.version); assertEquals("1.1.2", kept.latestVersion)
+        assertEquals("9.5 MB", kept.size); assertEquals("https://example.com/a.apk", kept.downloadUrl)
+        assertEquals(77L, kept.downloadCount); assertEquals("notes", kept.releaseNotes)
+        // Without a fresh star count the last known one stays
+        assertEquals(5, CatalogProcessor.keepReleaseState(fresh.copy(stars = null), old).stars)
     }
 
     @Test fun webCarryOver() {
@@ -591,6 +632,25 @@ class LogicTest {
         // No local record to prefer: the existing version heuristics decide, as before
         assertNull(resolveOwnedAppId(group, "com.kitsumed.shizucallrecorder", "2.0.0", Settings(), null, emptySet()))
     }
+    @Test fun attachedPrereleaseStaysInTheTagVersion() {
+        assertEquals("1.27.1a.29", CatalogProcessor.extractVersion("v1.27.1a.29"))
+        assertEquals("1.2.3a1", CatalogProcessor.extractVersion("v1.2.3a1"))
+        assertEquals("2.0.0", CatalogProcessor.extractVersion("v2.0.0"))
+        assertEquals("1.2.3", CatalogProcessor.extractVersion("app-1.2.3-arm64-v8a.apk"))
+        assertEquals("1.2.3", CatalogProcessor.extractVersion("v1.2.3-beta.1"))
+        // The installed version name equals the version taken from the tag, so there is no update to itself, and the next one is newer
+        assertEquals(0, compareVersions("1.27.1a.29", CatalogProcessor.extractVersion("v1.27.1a.29")))
+        assertTrue(compareVersions("1.27.1a.30", "1.27.1a.29") > 0)
+        val item = CatalogProcessor.processItem(
+            AppItem(id = "c", name = "C", githubRepo = "o/c"),
+            mapOf("o/c" to listOf(
+                CatalogProcessor.Release("v1.27.1a.29", "v1.27.1a.29", false, "2026-10-29T00:00:00Z", listOf(Triple("c.apk", "https://x/c29.apk", 40L))),
+                CatalogProcessor.Release("v1.27.1a.28", "v1.27.1a.28", false, "2026-10-08T00:00:00Z", listOf(Triple("c.apk", "https://x/c28.apk", 40L))),
+            )),
+        )
+        assertEquals(listOf("1.27.1a.29", "1.27.1a.28"), item.availableVersions.map { it.version })
+    }
+
     @Test fun relayInstalledAppOpensTheRelayListing() {
         val catalogApp = AppItem(id = "shizucallrecorder", name = "ShizuCall Recorder", packageName = "com.kitsumed.shizucallrecorder", category = "Utility")
         val relayApp = AppItem(id = "shizu:kitsumed/ShizuCallRecorder", name = "ShizuCallRecorder", packageName = "com.kitsumed.shizucallrecorder", category = "Communication")
@@ -655,6 +715,18 @@ class LogicTest {
         assertTrue(hasAvailableUpdate(app, "1.4.0", "Stable"))
     }
 
+    @Test fun iconCandidatesPreferStoreMetadataOverLauncherMipmaps() {
+        val c = iconCandidates("app")
+        assertEquals("fastlane/metadata/android/en-US/images/icon.png", c[0])
+        assertEquals("metadata/en-US/images/icon.png", c[1])
+        assertTrue(c.indexOf("metadata/en-US/images/icon.png") < c.indexOf("app/src/main/res/mipmap-xxxhdpi/ic_launcher.webp"))
+        assertTrue(c.indexOf("app/src/main/res/mipmap-xxxhdpi/ic_launcher.png") < c.indexOf("app/src/main/res/mipmap-xxxhdpi/ic_launcher.webp"))
+        assertTrue(c.indexOf("app/src/main/res/mipmap-xxxhdpi/ic_launcher.webp") < c.indexOf("app/src/main/res/mipmap-xxhdpi/ic_launcher.png"))
+        assertEquals(c.size, c.toSet().size)
+        assertTrue(iconCandidates().containsAll(ICON_PATHS))
+        assertTrue("other/src/main/res/mipmap-xxxhdpi/ic_launcher.png" in iconCandidates("other"))
+    }
+
     @Test fun readmeScreenshotsSkipBadgesAndResolvePaths() {
         val md = """
             <img src="fastlane/metadata/android/en-US/images/icon.png" alt="logo" width="96">
@@ -708,7 +780,7 @@ class LogicTest {
         assertEquals(Orbit.humanBytes("31.94 MB"), Orbit.apkMirrorVersionSizes(mirror)["1.9.44"])
         assertEquals(Orbit.humanBytes("31.94 MB"), Orbit.apkMirrorSize(mirror))
         assertEquals("Orbit can't maintain ReVanced apps. Follow Morphe instead.", Orbit.refused("https://github.com/revanced/revanced-manager"))
-        assertEquals("Orbit can't maintain Metrolist. Follow ArchiveTune or BiTChord instead.", Orbit.refused("https://github.com/mostafaalagamy/Metrolist", "Metrolist"))
+        assertEquals("Orion does not want Metrolist to be added on Orion.", Orbit.refused("https://github.com/mostafaalagamy/Metrolist", "Metrolist"))
         assertEquals(null, Orbit.refused("https://github.com/MorpheApp/morphe", "Morphe"))
         assertEquals(null, Orbit.refused("https://github.com/MorpheApp/MicroG-RE", "MicroG RE", "app.revanced.android.gms", "MorpheApp"))
         assertEquals(null, Orbit.refused("", "", "app.revanced.android.gms"))
@@ -1649,6 +1721,12 @@ class LogicTest {
         assertFalse(hasAvailableUpdate(rebuiltApp, "21.23.492", "Stable", sameBuild))
     }
 
+    @Test fun liteApksLinkIsSignedBeforeTheReferer() {
+        // Three hours after the Unix time 0 is 10800; base64 twice, "=" escaped
+        assertEquals("https://cdn.example/x.apk?token=TVRBNE1EQT0%3D#https://liteapks.com/app", Orbit.liteApksSigned("https://cdn.example/x.apk#https://liteapks.com/app", 0))
+        assertEquals("https://cdn.example/x.apk?token=TVRBNE1EQT0%3D", Orbit.liteApksSigned("https://cdn.example/x.apk", 0))
+    }
+
     @Test fun categoryFiltersDoNotRepeatMusicOrUtilityAppsAcrossUnrelatedCategories() {
         val musicPlayer = AppItem(
             id = "yt-music-client",
@@ -1685,6 +1763,23 @@ class LogicTest {
         val filterCats = availableFilterCategories(apps)
         assertEquals(listOf("All", "Media", "Music", "Utility"), filterCats)
         assertEquals(listOf("Media", "Music", "Utility"), homepageCategoryCards(apps).map { it.label })
+    }
+
+    @Test fun packageRecordedForAnotherEntryIsNotInstalledHere() {
+        val base = AppItem(id = "base", name = "Base", packageName = "com.music.base")
+        val fork = AppItem(id = "fork", name = "Fork", packageName = "com.music.base")
+        val other = AppItem(id = "other", name = "Other", packageName = "com.other")
+        val s = Settings(installedVersions = mapOf("base" to "1.11.1"))
+        val catalog = listOf(base, fork, other)
+        assertTrue(packageHeldByAnotherEntry(fork, s, catalog))
+        assertFalse(packageHeldByAnotherEntry(base, s, catalog))
+        assertFalse(packageHeldByAnotherEntry(other, s, catalog))
+        // Nothing recorded for the package: the entry may still be the one on the phone.
+        assertFalse(packageHeldByAnotherEntry(fork, Settings(), catalog))
+        // Once the fork has its own record it is installed, whatever else lists the package.
+        assertFalse(packageHeldByAnotherEntry(fork, Settings(installedVersions = mapOf("base" to "1.11.1", "fork" to "1.11.1")), catalog))
+        // The package the fork's own APK named wins over the one the catalog lists.
+        assertFalse(packageHeldByAnotherEntry(fork, s.copy(resolvedPackageNames = mapOf("fork" to "com.music.fork")), catalog))
     }
 
     @Test fun alternativePackageSourcesMatchSamePackageExcludingSelf() {
@@ -3180,6 +3275,98 @@ class LogicTest {
         val dupe = planUpdateAll(listOf(yt, yt.copy(name = "dupe")), readyIds = listOf(yt.id), downloadingIds = emptyList())
         assertEquals(1, dupe.install.size)
     }
+    @Test fun obtainiumLinksForOneRepoStaySeparateApps() {
+        fun config(pkg: String, name: String, filter: String) = kotlinx.serialization.json.buildJsonObject {
+            put("id", kotlinx.serialization.json.JsonPrimitive(pkg))
+            put("url", kotlinx.serialization.json.JsonPrimitive("https://github.com/FiorenMas/Revanced-And-Revanced-Extended-Non-Root"))
+            put("name", kotlinx.serialization.json.JsonPrimitive(name))
+            put("additionalSettings", kotlinx.serialization.json.JsonPrimitive("{\"apkFilterRegEx\":\"$filter\"}"))
+        }
+        fun link(pkg: String, name: String, filter: String) = "obtainium://app/" + java.net.URLEncoder.encode(config(pkg, name, filter).toString(), "UTF-8")
+        val yt = Orbit.parseImport(link("com.google.android.youtube", "YouTube", "youtube.*revanced"), 0).single()
+        val music = Orbit.parseImport(link("com.google.android.apps.youtube.music", "YouTube Music", "music.*revanced"), 0).single()
+        // #366-style report: two Add to Obtainium links from one repo used to share one id and overwrite each other.
+        assertNotEquals(yt.id, music.id)
+        assertEquals("https://github.com/FiorenMas/Revanced-And-Revanced-Extended-Non-Root", yt.url)
+        assertEquals(music.url, yt.url)
+        assertEquals("com.google.android.youtube", yt.packageName)
+        assertEquals("youtube.*revanced", yt.apkFilter)
+        // Re-adding the same link gives the same id
+        assertEquals(yt.id, Orbit.parseImport(link("com.google.android.youtube", "YouTube", "youtube.*revanced"), 0).single().id)
+        // A file holding both keeps both
+        val bothJson = "{\"apps\":[" + config("com.google.android.youtube", "YouTube", "youtube.*revanced") + "," + config("com.google.android.apps.youtube.music", "YouTube Music", "music.*revanced") + "]}"
+        assertEquals(2, Orbit.parseImport(bothJson, 0).size)
+        // An entry saved before the split has the URL-only id and still counts as the same app
+        val legacy = yt.copy(id = Orbit.idFor(yt.url))
+        assertTrue(Orbit.sameEntry(legacy, yt))
+        assertFalse(Orbit.sameEntry(legacy.copy(packageName = "com.example.other"), yt))
+        assertFalse(Orbit.sameEntry(legacy.copy(apkFilter = "other.apk"), yt))
+        assertFalse(Orbit.sameEntry(music, yt))
+        // A plain repo link (no package, no filters) keeps the original URL-only id
+        val plain = Orbit.parseImport("""{"apps":[{"url":"https://github.com/example/repo"}]}""", 0).single()
+        assertEquals(Orbit.idFor("https://github.com/example/repo"), plain.id)
+    }
+
+    @Test fun installWarningCountsOnlyWhenThePackageLanded() {
+        val pkg = com.orion.store.platform.PkgInfo(installed = true, version = "1.0", versionCode = 10, lastUpdateTime = 100L)
+        // #issue: dexopt external-profile warning with exit code 1 after a successful install must not report failure
+        assertTrue(com.orion.store.platform.installLanded(com.orion.store.platform.PkgInfo(false), pkg))
+        assertTrue(com.orion.store.platform.installLanded(pkg, pkg.copy(versionCode = 11)))
+        assertTrue(com.orion.store.platform.installLanded(pkg, pkg.copy(lastUpdateTime = 200L)))
+        assertFalse(com.orion.store.platform.installLanded(null, pkg))
+        assertFalse(com.orion.store.platform.installLanded(pkg, pkg))
+        assertFalse(com.orion.store.platform.installLanded(pkg, com.orion.store.platform.PkgInfo(false)))
+    }
+
+    @Test fun freshSettingsUseStackedDocksAndMorphRefresh() {
+        val s = Settings()
+        assertEquals("stacked", s.dockStyle)
+        assertEquals("morph", s.pullToRefreshCharacter)
+    }
+
+    @Test fun dateVersionWithReleaseSuffixIsTheSameBuild() {
+        // #344 mpv-android: the APK's own versionName is v2026-09-17-release while the tag says 2026-09-17.
+        assertEquals(0, compareVersions("2026-09-17", "2026-09-17-release"))
+        assertEquals(0, compareVersions("v2026-09-17-release", "2026-09-17"))
+        assertTrue(isSameVersion("2026-09-17-release", "2026-09-17"))
+        assertTrue(compareVersions("2026-09-18", "2026-09-17-release") > 0)
+        assertTrue(compareVersions("2026-09-16-release", "2026-09-17") < 0)
+        val mpv = AppItem(
+            id = "mpv-android", name = "mpv-android", packageName = "is.xyz.mpv", latestVersion = "2026-09-17",
+            availableVersions = listOf(VersionOption("Stable", "2026-09-17", "2026-09-17T00:00:00Z",
+                listOf(AppVariant("ARMv8a", "https://x/mpv.apk", 1L, "app-release.apk")), tag = "2026-09-17")),
+        )
+        assertFalse(hasAvailableUpdate(mpv, "v2026-09-17-release"))
+        assertFalse(hasAvailableUpdate(mpv, "2026-09-17-release"))
+        assertTrue(hasAvailableUpdate(mpv, "2026-09-16-release"))
+    }
+
+    @Test fun dateHelpersWorkWithoutJavaTime() {
+        // #345: java.time is API 26+ and minSdk is 24; Android 7 crashed as soon as a release date was parsed.
+        assertEquals(IsoTime.parseMillis("2026-12-04"), IsoTime.parseMillis("2026-12-04T00:00:00Z"))
+        assertEquals(IsoTime.parseMillis("2026-12-04T15:02:00Z"), IsoTime.parseMillis("2026-12-04T15:02:00.000Z"))
+        assertEquals(IsoTime.parseMillis("2026-12-04T15:02:00Z"), IsoTime.parseMillis("2026-12-04T20:32:00+05:30"))
+        assertEquals(0L, IsoTime.parseMillis("not a date"))
+        assertEquals("Mon, 22 Sep 2026 10:00:00 GMT".let { IsoTime.rfc1123Dotted(it) }, IsoTime.rfc1123Dotted("Mon, 22 Sep 2026 10:00:00 GMT"))
+        assertNotNull(IsoTime.rfc1123Dotted("Mon, 22 Sep 2026 10:00:00 GMT"))
+        assertEquals(10, IsoTime.daysSince("2026-12-01", IsoTime.parseMillis("2026-12-11T05:00:00Z")))
+        assertNull(IsoTime.daysSince("bad", 0L))
+        assertEquals(20261211, IsoTime.dailySeed(IsoTime.parseMillis("2026-12-11T12:00:00Z")))
+    }
+
+    @Test fun noJavaTimeInShippingCode() {
+        // Guard for #345: java.time only exists from API 26. Any new call in a release-date path crashes Android 7.
+        val root = listOf(java.io.File("src/main/java"), java.io.File("app/src/main/java")).firstOrNull { it.isDirectory } ?: return
+        val offenders = mutableListOf<String>()
+        root.walkTopDown().filter { it.extension == "kt" }.forEach { f ->
+            f.readLines().forEachIndexed { i, line ->
+                val t = line.trim()
+                if (t.startsWith("//") || t.startsWith("*") || t.startsWith("/*")) return@forEachIndexed
+                if ("java.time." in t) offenders += "${f.name}:${i + 1}: $t"
+            }
+        }
+        assertTrue("java.time is API 26+, use IsoTime instead: $offenders", offenders.isEmpty())
+    }
     @Test fun onlyThisUserAppliesEvenWithPerInstallOptions() {
         assertEquals(listOf("currentuser"), effectiveInstallOptions(null, true))
         assertEquals(listOf("grant", "currentuser"), effectiveInstallOptions(listOf("grant"), true))
@@ -3211,5 +3398,469 @@ class LogicTest {
         val legacy = json.decodeFromString(DataState.serializer(), "{\"tabs\":{\"android\":{\"query\":\"jellyfin\",\"category\":\"Media\" } } }")
         assertEquals("", legacy.tab("android").query)
         assertEquals("Media", legacy.tab("android").category)
+    }
+
+    @Test fun tvInTheProductNameIsNotTheArchitectureLabel() {
+        assertEquals("Universal", CatalogProcessor.determineArch("OwnTV-Mobile-v1.1.3.apk", "OwnTV"))
+        assertEquals("x86_64", CatalogProcessor.determineArch("OwnTV-Mobile-x86_64-v1.1.3.apk", "OwnTV"))
+        assertEquals("TV", CatalogProcessor.determineArch("OwnTV-v5.2.3-tv.apk", "OwnTV"))
+        assertEquals("TV", CatalogProcessor.determineArch("OwnTV-Mobile-v1.1.3.apk"))
+        val own = CatalogProcessor.processItem(
+            AppItem(id = "o/own", name = "OwnTV Mobile", githubRepo = "o/own"),
+            mapOf("o/own" to listOf(CatalogProcessor.Release("v1.1.3", "v1.1.3", false, "2026-11-09T00:00:00Z", listOf(Triple("OwnTV-Mobile-v1.1.3.apk", "https://x/a.apk", 40L))))),
+        ).availableVersions.single().variants.single()
+        assertEquals("Universal", own.arch)
+        assertEquals("Universal", variantLabel(own))
+    }
+
+    @Test fun aStoredReadingOfTheSameReleaseDoesNotOutrankTheFreshOne() {
+        fun opt(v: String, tag: String, date: String) = VersionOption("Stable", v, date, listOf(AppVariant("Universal", "https://x/$tag.apk", 1L, "a.apk")), tag = tag)
+        val existing = AppItem(id = "chaka", name = "Chaka", availableVersions = listOf(
+            opt("1.27.1", "v1.27.1a.29", "2026-10-29T00:00:00Z"), opt("1.27.1", "v1.27.1a.28", "2026-10-08T00:00:00Z")))
+        val fresh = AppItem(id = "chaka", name = "Chaka", availableVersions = listOf(
+            opt("1.27.1a.29", "v1.27.1a.29", "2026-10-29T00:00:00Z"), opt("1.27.1a.28", "v1.27.1a.28", "2026-10-08T00:00:00Z")))
+        val merged = CatalogProcessor.preserveFresherStreams(fresh, existing)
+        assertEquals(listOf("1.27.1a.29", "1.27.1a.28"), merged.availableVersions.map { it.version })
+        val newer = AppItem(id = "chaka", name = "Chaka", availableVersions = listOf(opt("1.28.0", "v1.28.0", "2026-12-01T00:00:00Z")))
+        val older = AppItem(id = "chaka", name = "Chaka", availableVersions = listOf(opt("1.27.0", "v1.27.0", "2026-09-01T00:00:00Z")))
+        assertEquals("1.28.0", CatalogProcessor.preserveFresherStreams(older, newer).availableVersions.first().version)
+    }
+
+    @Test fun aDownloadLinkWithRawSpacesIsStillADownloadLink() {
+        assertEquals("https://dl.example.dev/Photomath/Photomath%20v8.48.0%20(PREMIUM).apk#https://example.com/photomath.html",
+            sanitizeDownloadUrl("https://dl.example.dev/Photomath/Photomath v8.48.0 (PREMIUM).apk#https://example.com/photomath.html"))
+        assertEquals("https://dl.example.dev/App%20%5Bmod%5D.apk", sanitizeDownloadUrl("https://dl.example.dev/App [mod].apk"))
+        assertEquals("https://dl.example.dev/a/š.apk", sanitizeDownloadUrl("https://dl.example.dev/a/š.apk"))
+        assertEquals("https://dl.example.dev/Photomath/Photomath%20v8.47.1%20%28Premium%29.apk?token=ab%3D",
+            sanitizeDownloadUrl("https://dl.example.dev/Photomath/Photomath%20v8.47.1%20%28Premium%29.apk?token=ab%3D"))
+        assertEquals("#", sanitizeDownloadUrl("not a link"))
+        assertEquals("#", sanitizeDownloadUrl("file:///sdcard/a b.apk"))
+        assertEquals("#", sanitizeDownloadUrl("  "))
+    }
+
+    @Test fun extractVersionPreservesTagSuffixesAndRejectsAbiAndHashes() {
+        assertEquals("1.7.5-tv8", CatalogProcessor.extractVersion("v1.7.5-tv8"))
+        assertEquals("1.7.5-tv1", CatalogProcessor.extractVersion("v1.7.5-tv1"))
+        assertEquals("4.3.4.4445", CatalogProcessor.extractVersion("4.3.4-4445"))
+        assertEquals("153.0.8010.37", CatalogProcessor.extractVersion("v153.0.8010.37-11507ac1061b5ea227806f5e84db5a57df6ccf6a"))
+        assertEquals("1.2.3", CatalogProcessor.extractVersion("app-1.2.3-arm64.apk"))
+        assertEquals("1.2.3", CatalogProcessor.extractVersion("app-1.2.3-armv7.apk"))
+        assertEquals("1.2.3", CatalogProcessor.extractVersion("app-1.2.3-x64.apk"))
+        assertEquals("1.2.3", CatalogProcessor.extractVersion("app-1.2.3-x86.apk"))
+        assertEquals("1.2.3", CatalogProcessor.extractVersion("app-1.2.3-v8.apk"))
+        assertEquals("1.2.3", CatalogProcessor.extractVersion("app-1.2.3-api21.apk"))
+        assertEquals(0, compareVersions("1.27.1a.29", CatalogProcessor.extractVersion("v1.27.1a.29")))
+    }
+
+    @Test fun isStoreUpdatePostponedSnoozesOptionalUpdatesOnly() {
+        val now = 1_700_000_000_000L
+        val future = now + STORE_UPDATE_SNOOZE_DAYS * 86_400_000L
+        assertEquals(3, STORE_UPDATE_SNOOZE_DAYS)
+        assertTrue(isStoreUpdatePostponed("3.5.9", "3.5.0", future, now))
+        assertTrue(isStoreUpdatePostponed("3.5.9", null, future, now))
+        assertFalse(isStoreUpdatePostponed("3.5.9", "3.5.0", now - 1L, now))
+        assertFalse(isStoreUpdatePostponed("3.5.9", "3.6.0", future, now))
+        // One-time cap: eligible before snoozing on 3.5.9, locked out after snoozing even once expired until updated off 3.5.9.
+        assertTrue(canPostponeStoreUpdate("3.5.9", "3.5.0", ""))
+        assertFalse(canPostponeStoreUpdate("3.5.9", "3.5.0", "3.5.9"))
+        assertFalse(canPostponeStoreUpdate("3.5.9", "3.6.0", ""))
+        assertTrue(canPostponeStoreUpdate("3.5.10", "3.5.0", "3.5.9"))
+    }
+
+    @Test fun initialVtWarningPageRespectsToggle() {
+        val modded = AppItem(id = "yt-revanced", name = "YouTube ReVanced", author = "ReVanced")
+        val normal = AppItem(id = "normal-app", name = "Normal App", author = "Dev")
+        assertEquals(0, com.orion.store.ui.initialVtWarningPage(modded, skipWarnings = false, totalPages = 3))
+        assertEquals(3, com.orion.store.ui.initialVtWarningPage(modded, skipWarnings = true, totalPages = 3))
+        assertEquals(3, com.orion.store.ui.initialVtWarningPage(normal, skipWarnings = false, totalPages = 3))
+    }
+
+    @Test fun transferCatalogOwnershipCopiesInstallMetadataToOrbit() {
+        val before = Settings(
+            installedVersions = mapOf("cat1" to "1.2.0"),
+            installedBuilds = mapOf("cat1" to InstalledBuild("1.2.0", "1.2.0", "2026-01-01")),
+            installSources = mapOf("cat1" to "com.orion.store"),
+            appStreams = mapOf("cat1" to "Beta"),
+        )
+        val after = transferCatalogOwnership(before, "cat1", "orbit:123")
+        assertEquals("1.2.0", after.installedVersions["orbit:123"])
+        assertEquals("1.2.0", after.installedBuilds["orbit:123"]?.versionName)
+        assertEquals("com.orion.store", after.installSources["orbit:123"])
+        assertEquals("Beta", after.appStreams["orbit:123"])
+        assertFalse(isManaged("cat1", after))
+        assertTrue(isManaged("orbit:123", after))
+    }
+
+    @Test fun x86_64DevicesMatchSplitsAndVariants() {
+        val picked = com.orion.store.platform.Bundles.choose(
+            listOf("base.apk", "split_config.arm64_v8a.apk", "split_config.x86_64.apk", "split_config.xxhdpi.apk"),
+            abis = listOf("x86_64", "x86"),
+            densityDpi = 480,
+        )
+        assertEquals(listOf("base.apk", "split_config.x86_64.apk", "split_config.xxhdpi.apk"), picked)
+        assertTrue(archCompat("x86_64", "x86_64", listOf("x86_64", "x86")).first)
+        assertFalse(archCompat("ARM64", "x86_64", listOf("x86_64", "x86")).first)
+    }
+
+    @Test fun liteApksFileNameAppendsApkSuffixWhenMissing() {
+        assertEquals("Spotify-Mod.apk", Orbit.liteApksFileName("Spotify-Mod", "https://cdn.example/download/123"))
+        assertEquals("app.xapk", Orbit.liteApksFileName("app.xapk", "https://cdn.example/file"))
+        assertEquals("download", Orbit.liteApksFileName("download", "https://cdn.example/app.apk?token=1"))
+    }
+
+    @Test fun braveBetaDoesNotMapToNightlyOrStable() {
+        val beta = AppItem(id = "brave-beta", name = "Brave Beta", packageName = "com.brave.browser")
+        val cands = packageCandidates(beta, resolved = null)
+        assertTrue(cands.contains("com.brave.browser_beta"))
+        assertFalse(cands.contains("com.brave.browser"))
+        assertFalse(cands.contains("com.brave.browser_nightly"))
+    }
+
+    @Test fun assetLeafDecodesAndTrimsEncodedWhitespace() {
+        assertEquals("My App.apk", CatalogProcessor.assetLeaf("https://example.com/My%20App.apk%20"))
+        assertTrue(CatalogProcessor.isInstallerAsset("https://example.com/My%20App.apk%20"))
+        assertFalse(CatalogProcessor.isInstallerAsset("https://example.com/My%20App.apk.sha256%20"))
+    }
+
+    @Test fun lockedVariantPickAndSplitKeepTvBuildsSeparateOnPhones() {
+        val phone = AppVariant("ARMv8a", "https://x/BitChord-v1.10.1_arm64-v8a.apk", 45L, "BitChord-v1.10.1_arm64-v8a.apk")
+        val tv = AppVariant("ARMv8a", "https://x/BitChordTV-v1.10.1_arm64-v8a.apk", 44L, "BitChordTV-v1.10.1_arm64-v8a.apk")
+        val locked = Settings(lockVariant = true, preferredVariant = "ARMv8a")
+        // Phone: TV build does not trigger the picker against the lone phone ARMv8a build and sits in hidden extras.
+        assertEquals(phone, lockedVariantPick(listOf(phone, tv), emptyList(), locked, FormFactor.PHONE))
+        val (phoneShown, phoneHidden) = lockedPickerSplit(listOf(phone, tv), emptyList(), locked, FormFactor.PHONE)
+        assertEquals(listOf(phone), phoneShown)
+        assertEquals(listOf(tv), phoneHidden)
+        // TV: TV build surfaces first in the primary list.
+        val (tvShown, tvHidden) = lockedPickerSplit(listOf(phone, tv), emptyList(), locked, FormFactor.TV)
+        assertEquals(listOf(tv), tvShown)
+        assertEquals(listOf(phone), tvHidden)
+    }
+
+    @Test fun variantLabelStripsCompoundRedundantUniversalToken() {
+        val full = AppVariant("Universal", "https://x/SimpMusic-full-universal.apk", 30L, "SimpMusic-full-universal.apk")
+        val foss = AppVariant("Universal", "https://x/SimpMusic-foss-universal.apk", 28L, "SimpMusic-foss-universal.apk")
+        val plain = AppVariant("Universal", "https://x/SimpMusic-universal.apk", 26L, "SimpMusic-universal.apk")
+        val all = listOf(full, foss, plain)
+        assertEquals("Universal · full", variantLabel(full, all))
+        assertEquals("Universal · foss", variantLabel(foss, all))
+        assertEquals("Universal · default", variantLabel(plain, all))
+    }
+
+    @Test fun gboardMorpheReleaseArm64SuffixMatchesCatalogVersion() {
+        val asset = "gboard-universal-morphe-patches-v18.8.3.1022711984-release-arm64-v8a.apk"
+        assertEquals("18.8.3.1022711984", CatalogProcessor.extractVersion(asset))
+        assertEquals(0, compareVersions("18.8.3.1022711984-release-arm64-v8a", "18.8.3.1022711984"))
+        assertEquals(0, compareVersions("v18.8.3.1022711984-release-arm64-v8a", "18.8.3.1022711984"))
+        assertEquals(0, compareVersions("1.2.3-armeabi-v7a", "1.2.3"))
+        assertEquals(0, compareVersions("app-v4.2.1-arm64-v8a", "4.2.1"))
+        assertTrue(isSameVersion("18.8.3.1022711984-release-arm64-v8a", "18.8.3.1022711984"))
+        val app = AppItem(
+            id = "google-keyboard",
+            name = "Gboard Morphe",
+            packageName = "dev.jason.com.google.android.inputmethod.latin",
+            gitlabRepo = "Grininja/community-builds",
+            releaseKeyword = "gboard",
+            version = "18.8.3.1022711984",
+            latestVersion = "18.8.3.1022711984",
+            availableVersions = listOf(
+                VersionOption(
+                    "Stable",
+                    "18.8.3.1022711984",
+                    "2026-11-28T10:23:37Z",
+                    listOf(AppVariant("ARMv8a", "https://gitlab.example/$asset", 50_000_000L, asset, "2026-11-28T10:23:37Z")),
+                    tag = "latest",
+                )
+            ),
+        )
+        assertFalse(hasAvailableUpdate(app, "18.8.3.1022711984-release-arm64-v8a"))
+        assertFalse(hasAvailableUpdate(app, "18.8.3.1022711984-release-arm64-v8a", build = InstalledBuild("18.8.3.1022711984-release-arm64-v8a", "18.8.3.1022711984", "2026-11-28T10:23:37Z")))
+    }
+
+    @Test fun orionExtraRootsBundleParsesAllCertificates() {
+        val pem = java.io.File("src/main/res/raw/orion_extra_roots.pem")
+        assertTrue("Expected ${pem.absolutePath} to exist", pem.exists())
+        val cf = java.security.cert.CertificateFactory.getInstance("X.509")
+        val certs = pem.inputStream().use { cf.generateCertificates(it) }
+        assertTrue("Expected bundled root certificates, got ${certs.size}", certs.size >= 10)
+    }
+
+    @Test fun tokenVaultRoundTripsWrongPassphraseAndTamper() {
+        val src = Settings(
+            githubToken = "ghp_secret_123",
+            gitlabToken = "glpat_456",
+            codebergToken = "cb_789",
+            repoTokens = mapOf("github.com/org/private" to "ghp_scoped"),
+        )
+        assertTrue(TokenVault.hasTokens(src))
+        assertFalse(TokenVault.hasTokens(Settings()))
+        assertNull(TokenVault.encrypt(src, "   "))
+        assertNull(TokenVault.encrypt(Settings(), "passphrase"))
+
+        val bundle = TokenVault.encrypt(src, "correct horse battery staple")!!
+        val restored = TokenVault.decrypt(bundle, "correct horse battery staple")
+        assertEquals("ghp_secret_123", restored.githubToken)
+        assertEquals("glpat_456", restored.gitlabToken)
+        assertEquals("cb_789", restored.codebergToken)
+        assertEquals("ghp_scoped", restored.repoTokens["github.com/org/private"])
+
+        val applied = TokenVault.applyTokens(Settings(repoTokens = mapOf("gitlab.com/a/b" to "keep")), restored)
+        assertEquals("ghp_secret_123", applied.githubToken)
+        assertEquals("keep", applied.repoTokens["gitlab.com/a/b"])
+        assertEquals("ghp_scoped", applied.repoTokens["github.com/org/private"])
+
+        // Wrong passphrase must fail GCM verification
+        assertTrue(runCatching { TokenVault.decrypt(bundle, "wrong password") }.isFailure)
+        // Tampered ciphertext must fail GCM verification
+        val rawCt = TokenVault.b64Decode(bundle.ct)
+        rawCt[0] = (rawCt[0].toInt() xor 0xFF).toByte()
+        val tampered = bundle.copy(ct = TokenVault.b64Encode(rawCt))
+        assertTrue(runCatching { TokenVault.decrypt(tampered, "correct horse battery staple") }.isFailure)
+    }
+
+    @Test fun magiskCompatibilityChecksApiAndTv() {
+        val apiMod = MagiskModule(id = "mod_a", name = "Audio Fix", minApi = 28, maxApi = 34)
+        assertEquals(MagiskCompat.COMPATIBLE, magiskCompatibility(apiMod, sdk = 33, isTv = false).status)
+        assertEquals(MagiskCompat.UNSUPPORTED, magiskCompatibility(apiMod, sdk = 26, isTv = false).status)
+        assertEquals(MagiskCompat.UNSUPPORTED, magiskCompatibility(apiMod, sdk = 35, isTv = false).status)
+
+        val unknownMod = MagiskModule(id = "mod_b", name = "Tweaks", description = "General kernel tweak")
+        assertEquals(MagiskCompat.UNKNOWN, magiskCompatibility(unknownMod, sdk = 34, isTv = false).status)
+        assertEquals(MagiskCompat.UNKNOWN, magiskCompatibility(unknownMod, sdk = 34, isTv = true).status)
+
+        val tvOk = MagiskModule(id = "tv_mod", name = "ATV Optimizer", description = "Built for Android TV leanback")
+        assertEquals(MagiskCompat.COMPATIBLE, magiskCompatibility(tvOk, sdk = 33, isTv = true).status)
+
+        val tvNo = MagiskModule(id = "fp_mod", name = "Fingerprint Boost", description = "Improves fingerprint sensor speed")
+        assertEquals(MagiskCompat.UNSUPPORTED, magiskCompatibility(tvNo, sdk = 33, isTv = true).status)
+    }
+
+    @Test fun autoUpdateScopeFiltersCatalogAndOrbit() {
+        val cat = AppItem(id = "newpipe", name = "NewPipe")
+        val orb = AppItem(id = "orbit:abc123", name = "Custom App")
+        val both = listOf(cat, orb)
+        assertEquals(listOf(cat, orb), filterAutoUpdateApps(both, "both"))
+        assertEquals(listOf(cat), filterAutoUpdateApps(both, "library"))
+        assertEquals(listOf(orb), filterAutoUpdateApps(both, "orbit"))
+    }
+
+    @Test fun formatDownloadProgressIncludesMbAndPercent() {
+        assertEquals("10.0 MB / 40.0 MB · 25%", formatDownloadProgress(10L * 1_048_576L, 40L * 1_048_576L, 25))
+        assertEquals("5.0 MB", formatDownloadProgress(5L * 1_048_576L, 0L, -1))
+        assertEquals("72%", formatDownloadProgress(0L, 0L, 72))
+    }
+
+    @Test fun effectiveThemeHonorsSystemDarkSelection() {
+        val sysOled = Settings(theme = "system", isOled = false, systemDarkTheme = "oled")
+        assertEquals("light", sysOled.effectiveTheme(systemDark = false))
+        assertEquals("oled", sysOled.effectiveTheme(systemDark = true))
+        assertTrue(sysOled.effectiveOled(systemDark = true))
+        assertFalse(sysOled.effectiveOled(systemDark = false))
+
+        val sysDusk = Settings(theme = "system", isOled = false, systemDarkTheme = "dusk")
+        assertEquals("dusk", sysDusk.effectiveTheme(systemDark = true))
+        assertFalse(sysDusk.effectiveOled(systemDark = true))
+    }
+
+    @Test fun firstTabKeyForDockAndQuickActions() {
+        val s = Settings(dock2Enabled = true, dock1Tabs = listOf("android", "pc", "about"), dock2Tabs = listOf("orbit", "myapps"), hiddenTabs = listOf("android"))
+        assertEquals("pc", firstTabKeyForDock(s, 0))
+        assertEquals("orbit", firstTabKeyForDock(s, 1))
+
+        assertEquals("none", s.dockAction)
+        assertEquals("search", s.withDockAction("search").dockAction)
+        assertEquals("submit", s.withDockAction("submit").dockAction)
+        assertEquals("downloads", s.withDockAction("downloads").dockAction)
+        assertEquals("none", s.withDockAction("invalid_action").dockAction)
+    }
+
+    @Test fun missingSubmissionFieldsDetectsOnlyUnfilledRequiredFields() {
+        assertTrue(
+            missingSubmissionFields(
+                android = true, tv = false,
+                repoUrl = "https://github.com/a/b", downloadUrl = "",
+                name = "App", description = "Desc", icon = "https://icon",
+                packageName = "com.a.b", shotsCount = 3, allowNoShots = false,
+            ).isEmpty()
+        )
+        assertEquals(
+            listOf(SubmissionMissingField.PACKAGE_NAME, SubmissionMissingField.SCREENSHOTS),
+            missingSubmissionFields(
+                android = true, tv = false,
+                repoUrl = "https://github.com/a/b", downloadUrl = "",
+                name = "App", description = "Desc", icon = "https://icon",
+                packageName = "", shotsCount = 1, allowNoShots = false,
+            ),
+        )
+        assertTrue(
+            missingSubmissionFields(
+                android = false, tv = true,
+                repoUrl = "", downloadUrl = "https://example.com/tv.apk",
+                name = "TV App", description = "Desc", icon = "https://icon",
+                packageName = "", shotsCount = 0, allowNoShots = true,
+            ).isEmpty()
+        )
+    }
+
+    @Test fun gitHashShapedLikeACounterIsStillAHash() {
+        // Issue #399: this entinyGram build's hash is one letter and then only digits, the shape of a
+        // counter tag ("T115"), so it ranked below its own release and the update never went away.
+        assertEquals(0, compareVersions("13.4.6", "13.4.6-c402281"))
+        assertEquals(0, compareVersions("13.4.6-c402281", "13.4.6"))
+        assertTrue(isSameVersion("13.4.6", "13.4.6-c402281"))
+        assertTrue(isSameVersion("13.4.6", "13.4.6-ab12345"))
+        // Real counters keep ordering builds.
+        assertTrue(compareVersions("13.4.6-T115", "13.4.6-T112") > 0)
+        assertTrue(compareVersions("13.4.6-T115", "13.4.6") < 0)
+        assertTrue(compareVersions("13.4.6-c12", "13.4.6") < 0)
+        assertTrue(compareVersions("13.4.6-r1234567", "13.4.6") < 0)
+
+        val apk = AppVariant("arm64-v8a", "https://x/e.apk", 100L, "entinyGram-13.4.6.apk")
+        val rel2 = VersionOption("Stable", "13.4.6", "2026-12-14T12:46:54Z", listOf(apk), tag = "v13.4.6-release.2")
+        val rel3 = VersionOption("Stable", "13.4.6", "2026-12-24T20:30:43Z", listOf(apk.copy(size = 120L, name = "entinygram-arm64-13.4.6-2026122400.apk")), tag = "v13.4.6-release.3")
+        val app = AppItem(
+            id = "entinygram", name = "entinyGram", packageName = "ua.entaytion.entinygram", latestVersion = "13.4.6",
+            availableVersions = listOf(rel2),
+        )
+        val record = InstalledBuild(versionName = "13.4.6-c402281", offered = "13.4.6", releaseDate = "2026-12-14T12:46:54Z")
+        // Same release.2 installed -> never loops.
+        assertFalse(hasAvailableUpdate(app, "13.4.6-c402281"))
+        assertFalse(hasAvailableUpdate(app, "13.4.6-c402281", build = record))
+        assertFalse(hasAvailableUpdate(app, "13.4.6-c402281", installedLastUpdateTime = parseReleaseEpochMs("2026-12-15T00:00:00Z")))
+
+        // Newer release.3 on the same base version 13.4.6 with a newer commit/date -> shows update, then stops after install.
+        val appWithRel3 = app.copy(availableVersions = listOf(rel3, rel2))
+        assertTrue(hasAvailableUpdate(appWithRel3, "13.4.6-c402281", build = record))
+        assertTrue(hasAvailableUpdate(appWithRel3, "13.4.6-c402281", installedLastUpdateTime = parseReleaseEpochMs("2026-12-15T00:00:00Z")))
+        val updatedRecord = InstalledBuild(versionName = "13.4.6-a1b2c3d", offered = "13.4.6", releaseDate = "2026-12-24T20:30:43Z")
+        assertFalse(hasAvailableUpdate(appWithRel3, "13.4.6-a1b2c3d", build = updatedRecord))
+        assertFalse(hasAvailableUpdate(appWithRel3, "13.4.6-a1b2c3d", installedLastUpdateTime = parseReleaseEpochMs("2026-12-25T00:00:00Z")))
+
+        // The Updates list (availableUpdates) must agree with DetailScreen without requiring patched-build rebuildVerdicts.
+        val sRel2 = Settings(
+            installedVersions = mapOf(app.id to "13.4.6-c402281"),
+            installedBuilds = mapOf(app.id to record),
+            enableRebuildDateCheck = true,
+        )
+        assertEquals(listOf(app.id), availableUpdates(listOf(appWithRel3), sRel2, 1L).map { it.id })
+        val sRel3 = sRel2.copy(
+            installedVersions = mapOf(app.id to "13.4.6-a1b2c3d"),
+            installedBuilds = mapOf(app.id to updatedRecord),
+        )
+        assertEquals(emptyList<String>(), availableUpdates(listOf(appWithRel3), sRel3, 1L).map { it.id })
+
+        // Two git hashes never sort alphabetically; newer date with a different hash still flags an update.
+        assertEquals(0, compareVersions("13.4.6-a111111", "13.4.6-c402281"))
+        val hashApp = app.copy(availableVersions = listOf(rel3.copy(version = "13.4.6-a111111")))
+        assertTrue(hasAvailableUpdate(hashApp, "13.4.6-c402281", build = record))
+        assertFalse(hasAvailableUpdate(hashApp, "13.4.6-a111111", build = record))
+
+        val next = app.copy(availableVersions = listOf(VersionOption("Stable", "13.4.7", "2026-12-20T00:00:00Z", listOf(apk), tag = "v13.4.7-release.1")) + app.availableVersions)
+        assertTrue(hasAvailableUpdate(next, "13.4.6-c402281"))
+        assertTrue(hasAvailableUpdate(next, "13.4.6-c402281", build = record))
+    }
+
+    @Test fun handOffLeavesTheSameStateAsAnOrbitInstall() {
+        // Issue #396: the catalog entry was parked under Not managed and still read as installed.
+        val before = Settings(
+            installedVersions = mapOf("cat1" to "8.1.1"),
+            installedBuilds = mapOf("cat1" to InstalledBuild("8.1.1", "8.1.1", "2026-12-01", sourceAppId = "cat1", variantKey = "Universal · github")),
+            installSources = mapOf("cat1" to "com.orion.store"),
+            resolvedPackageNames = mapOf("cat1" to "com.demo.app"),
+            packageOwners = mapOf("com.demo.app" to "cat1"),
+            installProvenance = mapOf("com.demo.app" to "cat1"),
+        )
+        val after = transferCatalogOwnership(before, "cat1", "orbit:1", "com.demo.app")
+        assertEquals(mapOf("orbit:1" to "8.1.1"), after.installedVersions)
+        assertEquals("orbit:1", after.installedBuilds["orbit:1"]?.sourceAppId)
+        assertFalse("cat1" in after.installedBuilds)
+        assertEquals("orbit:1", after.installProvenance["com.demo.app"])
+        assertEquals("orbit:1", after.packageOwners["com.demo.app"])
+        assertTrue(after.appManage.isEmpty())
+        assertEquals(before, restoreCatalogOwnership(after, "cat1", "orbit:1", "com.demo.app"))
+    }
+
+    @Test fun removingAnOlderHandOffClearsItsNotManagedMark() {
+        val old = Settings(
+            installedVersions = mapOf("cat1" to "1.0", "orbit:1" to "1.0"),
+            appManage = mapOf("cat1" to false, "orbit:1" to true, "other" to false),
+        )
+        val after = restoreCatalogOwnership(old, "cat1", "orbit:1", "com.demo.app")
+        assertEquals(mapOf("cat1" to "1.0"), after.installedVersions)
+        assertEquals(mapOf("other" to false), after.appManage)
+    }
+
+    @Test fun flavorFilterKeepsOnlyThePickedFlavor() {
+        fun files(vararg n: String) = n.map { AppVariant(CatalogProcessor.determineArch(it), "https://x/$it", 1L, it) }
+        val shell = files("aShellYou-v8.1.1-fdroid-release.apk", "aShellYou-v8.1.1-github-release.apk")
+        assertEquals("aShellYou.*github", flavorFilter("aShellYou", shell[1], shell))
+        assertEquals("aShellYou.*fdroid", flavorFilter("aShellYou", shell[0], shell))
+        assertEquals("github", flavorFilter("", shell[1], shell))
+        val plain = files("demo-2.0.apk", "demo-2.0-foss.apk")
+        val rx = Regex(flavorFilter("demo", plain[0], plain), RegexOption.IGNORE_CASE)
+        assertTrue(rx.containsMatchIn("demo-3.0.apk"))
+        assertFalse(rx.containsMatchIn("demo-3.0-foss.apk"))
+        val abis = files("demo-arm64-v8a.apk", "demo-armeabi-v7a.apk")
+        assertEquals("demo", flavorFilter("demo", abis[0], abis))
+        val versions = files("demo-build12.apk", "demo-build13.apk")
+        assertEquals("demo", flavorFilter("demo", versions[0], versions))
+    }
+
+    @Test fun handOffKeepsTheInstalledFlavor() {
+        val fdroid = AppVariant("Universal", "https://x/f.apk", 23L, "aShellYou-v8.1.1-fdroid-release.apk")
+        val github = AppVariant("Universal", "https://x/g.apk", 25L, "aShellYou-v8.1.1-github-release.apk")
+        val app = AppItem(id = "ashell", name = "aShell You", githubRepo = "DP-Hridayan/aShellYou", releaseKeyword = "aShellYou", packageName = "in.hridayan.ashell",
+            availableVersions = listOf(VersionOption("Stable", "8.1.1", "2026-12-01", listOf(github, fdroid), "v8.1.1")))
+        val entry = Orbit.fromCatalogApp(app, 1L)!!
+        fun keep(build: InstalledBuild?, size: Long) = Orbit.keepFlavor(entry, app, "Stable", build, size, Settings(), "arm64-v8a", listOf("arm64-v8a"))
+        assertEquals("aShellYou.*github", keep(null, 0L).apkFilter)
+        assertEquals(listOf(github), keep(null, 0L).versions.single().variants)
+        assertEquals("aShellYou.*fdroid", keep(null, 23L).apkFilter)
+        assertEquals("aShellYou.*fdroid", keep(InstalledBuild("8.1.1", variantKey = "Universal · fdroid"), 0L).apkFilter)
+        val rel = CatalogProcessor.Release(tag = "v8.1.2", name = "v8.1.2", prerelease = false, date = "2026-12-20T00:00:00Z",
+            assets = listOf(Triple("aShellYou-v8.1.2-fdroid-release.apk", "https://x/f2.apk", 23L), Triple("aShellYou-v8.1.2-github-release.apk", "https://x/g2.apk", 25L)))
+        assertEquals(listOf("https://x/g2.apk"), Orbit.versionsOf(keep(null, 0L), listOf(rel)).single().variants.map { it.url })
+    }
+
+    @Test fun obtainiumAddLinksAndThirdPartyForkNamesWork() {
+        // Issue #418: obtainium://add/<url> and directory redirect wrapper
+        val raw = "obtainium://add/https://github.com/IacobIonut01/ReFra"
+        assertEquals("https://github.com/IacobIonut01/ReFra", Orbit.parseImport(raw, 10L).single().url)
+        val wrapped = "https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/IacobIonut01/ReFra"
+        assertEquals("https://github.com/IacobIonut01/ReFra", Orbit.parseImport(wrapped, 10L).single().url)
+        val encoded = "https://apps.obtainium.imranr.dev/redirect?r=" + java.net.URLEncoder.encode(raw, "UTF-8")
+        assertEquals("https://github.com/IacobIonut01/ReFra", Orbit.parseImport(encoded, 10L).single().url)
+        val encodedInner = "obtainium://add/" + java.net.URLEncoder.encode("https://github.com/IacobIonut01/ReFra", "UTF-8")
+        assertEquals("https://github.com/IacobIonut01/ReFra", Orbit.parseImport(encodedInner, 10L).single().url)
+        // Reverted #293: names starting with "revanced " are refused again.
+        assertEquals("Orbit can't maintain ReVanced apps. Follow Morphe instead.", Orbit.refused("https://github.com/trmdi/revanced-magisk-module", "Revanced Magisk Module", "", "trmdi"))
+        assertEquals("Orbit can't maintain ReVanced apps. Follow Morphe instead.", Orbit.refused("https://github.com/revanced/revanced-manager", "ReVanced Manager", "", "revanced"))
+    }
+
+    @Test fun detailCopyHelpersAndSourceRepoUrl() {
+        // PR #387 & #390
+        assertEquals("Demo v1.2.3", formatAppCopyVersion("Demo", "v1.2.3", "2.0.0"))
+        assertEquals("Demo v2.0.0", formatAppCopyVersion("Demo", null, "v2.0.0"))
+        assertEquals("Demo", formatAppCopyVersion("Demo", "", ""))
+        assertEquals("https://github.com/owner/repo", sourceRepoWebUrl(AppItem(id = "a", name = "A", githubRepo = "owner/repo")))
+        assertEquals("https://gitlab.example.com/group/app", sourceRepoWebUrl(AppItem(id = "b", name = "B", gitlabRepo = "group/app", gitlabDomain = "gitlab.example.com")))
+        assertEquals("https://codeberg.org/user/tool", sourceRepoWebUrl(AppItem(id = "c", name = "C", codebergRepo = "user/tool")))
+        assertNull(sourceRepoWebUrl(AppItem(id = "d", name = "D")))
+    }
+
+    @Test fun playProtectBlocksAndMangledObtainiumAddLinks() {
+        // PR #421 / #398: Play Protect blocks are actionable failures, not silent cancels.
+        assertTrue(isActionableInstallFailure("INSTALL_FAILED_VERIFICATION_FAILURE: Install not allowed for file"))
+        assertTrue(isActionableInstallFailure("INSTALL_FAILED_VERIFICATION_TIMEOUT"))
+        assertEquals("INSTALL_FAILED_VERIFICATION_TIMEOUT", verifierBlock(-21))
+        assertEquals("INSTALL_FAILED_VERIFICATION_FAILURE", verifierBlock(-22))
+        assertNull(verifierBlock(0))
+        assertNull(verifierBlock(-115))
+
+        // PR #420 / #418: single-slash mangled URLs and mixed multi-line pastes.
+        val repo = "https://github.com/IacobIonut01/ReFra"
+        assertEquals(listOf(repo), Orbit.parseImport("obtainium://add/https:/github.com/IacobIonut01/ReFra", 0).map { it.url })
+        assertEquals(listOf(repo, "https://codeberg.org/a/b"), Orbit.parseImport("obtainium://add/$repo\nhttps://codeberg.org/a/b", 0).map { it.url })
+        assertTrue(Orbit.parseImport("obtainium://add/file:///sdcard/x", 0).isEmpty())
     }
 }

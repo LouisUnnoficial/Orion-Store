@@ -44,6 +44,14 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 
 class NativeError(code: String) : Exception(code)
+/** Whether an install that exited non-zero still landed: some ROMs finish installing and then print a dexopt external-profile
+ *  warning with exit code 1. Only the package manager's before/after state is trusted, so a real failure stays a failure. */
+internal fun installLanded(before: PkgInfo?, after: PkgInfo?): Boolean {
+    if (before == null || after == null || !after.installed) return false
+    if (!before.installed) return true
+    return after.versionCode != before.versionCode || after.version != before.version ||
+        after.lastUpdateTime != before.lastUpdateTime || after.baseApkSize != before.baseApkSize
+}
 
 data class PkgInfo(
     val installed: Boolean,
@@ -75,6 +83,8 @@ object ResultHost {
 
 private const val APK_MIME = "application/vnd.android.package-archive"
 private const val SHIZUKU_CODE = 7302
+/** Intent.EXTRA_INSTALL_RESULT, which the SDK hides: the PackageManager code of a finished install. */
+private const val EXTRA_INSTALL_RESULT = "android.intent.extra.INSTALL_RESULT"
 private val DANGEROUS = setOf(
     "android.permission.CAMERA", "android.permission.RECORD_AUDIO", "android.permission.ACCESS_FINE_LOCATION", "android.permission.ACCESS_COARSE_LOCATION",
     "android.permission.READ_CONTACTS", "android.permission.WRITE_CONTACTS", "android.permission.READ_SMS", "android.permission.SEND_SMS", "android.permission.RECEIVE_SMS",
@@ -245,6 +255,8 @@ class AppTracker(val ctx: Context) {
         val elapsed = android.os.SystemClock.elapsedRealtime() - t0
         val launched = data?.hasExtra("host_err") != true
         if (code == Activity.RESULT_OK) return
+        // Blocked by Play Protect: the session below would only show the same prompt again and be blocked again (#398)
+        com.orion.store.data.verifierBlock(data?.getIntExtra(EXTRA_INSTALL_RESULT, 0) ?: 0)?.let { throw NativeError(it) }
         // Android 8 / OEM installers (e.g. EMUI) sometimes reject ACTION_VIEW for FileProvider APKs; fall back to a PackageInstaller session
         if (!launched || code != Activity.RESULT_CANCELED || elapsed < 350L) {
             val (status, msg) = SessionInstall.commit(ctx, parts, archivePackage(parts[0]), ask = true)
@@ -340,11 +352,24 @@ class AppTracker(val ctx: Context) {
         val raw = resolve(fileName)
         val parts = Bundles.parts(ctx, raw)
         if (parts.isEmpty()) throw NativeError("CORRUPT_APK")
+        // Snapshot before installing: a non-zero exit that follows a real install (a ROM's post-install dexopt profile warning)
+        // is only trusted when the package on the phone actually changed.
+        val probePkg = runCatching { archivePackage(raw) }.getOrNull()?.takeIf { it.isNotBlank() }
+        val before = probePkg?.let { runCatching { freshPkgInfo(it) }.getOrNull() }
+        suspend fun landed(): Boolean {
+            if (probePkg == null) return false
+            repeat(3) {
+                val after = runCatching { freshPkgInfo(probePkg) }.getOrNull()
+                if (installLanded(before, after)) return true
+                delay(200)
+            }
+            return false
+        }
         if (parts.size > 1) {
             try { installMany(parts, opts) } catch (e: Exception) {
-                if (!streamDropped(e.message)) throw e
+                if (!streamDropped(e.message)) { if (landed()) return@withContext; throw e }
                 val (status, msg) = SessionInstall.commit(ctx, parts, null, true)
-                if (status != android.content.pm.PackageInstaller.STATUS_SUCCESS && status != android.content.pm.PackageInstaller.STATUS_PENDING_USER_ACTION)
+                if (status != android.content.pm.PackageInstaller.STATUS_SUCCESS && status != android.content.pm.PackageInstaller.STATUS_PENDING_USER_ACTION && !landed())
                     throw NativeError(msg ?: e.message ?: "Stream closed")
             }
             return@withContext
@@ -376,9 +401,15 @@ class AppTracker(val ctx: Context) {
         if (code != 0 && streamDropped(err)) {
             val (status, msg) = SessionInstall.commit(ctx, listOf(f), null, true)
             if (status == android.content.pm.PackageInstaller.STATUS_SUCCESS || status == android.content.pm.PackageInstaller.STATUS_PENDING_USER_ACTION) return@withContext
+            if (landed()) return@withContext
             throw NativeError(msg ?: ctx.getString(R.string.apptracker_install_failed_code, code, err))
         }
-        if (code != 0) throw NativeError(ctx.getString(R.string.apptracker_install_failed_code, code, err))
+        if (code != 0) {
+            // Some ROMs install the APK, print a dexopt external-profile warning and exit 1 anyway: success is what the
+            // package manager reports, not the exit code alone.
+            if (landed()) return@withContext
+            throw NativeError(ctx.getString(R.string.apptracker_install_failed_code, code, err))
+        }
     }
 
     /** Split bundles: pm install-create, then one stdin write per APK, then commit. */

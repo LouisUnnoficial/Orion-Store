@@ -102,6 +102,13 @@ fun OrbitTab(vm: MainViewModel, padding: PaddingValues) {
         vm.orbitIncoming = null
         if (inc.size == 1) { add = inc[0]; adding = true } else importing = inc
     }
+    LaunchedEffect(vm.orbitAddRequest) {
+        if (vm.orbitAddRequest > 0) {
+            vm.orbitAddRequest = 0
+            add = null
+            adding = true
+        }
+    }
     val q = vm.orbitQuery.trim()
     val updates = remember(vm.updates, d.activeDownloads, d.readyToInstall) {
         vm.updates.filter { Orbit.owns(it.id) && it.id !in d.activeDownloads && it.id !in d.readyToInstall }
@@ -119,11 +126,22 @@ fun OrbitTab(vm: MainViewModel, padding: PaddingValues) {
             hit && srcOk && tagOk && updOk
         }.let { list ->
             when (s.orbitSort) {
-                OrbitSort.UPDATE_DATE -> list.sortedWith(
-                    compareByDescending<OrbitApp> { o -> o.versions.maxOfOrNull { it.date.take(10) }.orEmpty() }
-                        .thenByDescending { it.addedAt }
-                        .thenComparator { a, b -> collator.compare(a.name, b.name) }
-                )
+                OrbitSort.UPDATE_DATE -> {
+                    val newest = list.associate { o -> o.id to o.versions.maxOfOrNull { it.date.take(10) }.orEmpty() }
+                    list.sortedWith(
+                        compareByDescending<OrbitApp> { newest[it.id].orEmpty() }
+                            .thenByDescending { it.addedAt }
+                            .thenComparator { a, b -> collator.compare(a.name, b.name) }
+                    )
+                }
+                OrbitSort.UPDATE_AVAILABLE -> {
+                    val newest = list.associate { o -> o.id to o.versions.maxOfOrNull { it.date.take(10) }.orEmpty() }
+                    list.sortedWith(
+                        compareByDescending<OrbitApp> { it.id in updateIds }
+                            .thenByDescending { newest[it.id].orEmpty() }
+                            .thenComparator { a, b -> collator.compare(a.name, b.name) }
+                    )
+                }
                 OrbitSort.DATE_ADDED -> list.sortedWith(
                     compareByDescending<OrbitApp> { it.addedAt }
                         .thenComparator { a, b -> collator.compare(a.name, b.name) }
@@ -152,9 +170,13 @@ fun OrbitTab(vm: MainViewModel, padding: PaddingValues) {
             item("header", span = full) { Header(vm) }
             item("bar", span = full) {
                 if (selecting) {
-                    SelectionBar(count = picked.size,
+                    SelectionBar(
+                        count = picked.size,
+                        total = shown.size,
                         onCancel = { selecting = false; picked = emptySet() },
-                        onRemove = { vm.orbitRemoveMany(picked); selecting = false; picked = emptySet() })
+                        onSelectAll = { picked = shown.map { it.id }.toSet(); vm.haptic(H.SELECTION) },
+                        onRemove = { vm.orbitRemoveMany(picked); selecting = false; picked = emptySet() },
+                    )
                 } else OrbitBar(
                     sources, tags, pickedSources, pickedTags, updatesOnly, updates.size, s.orbitSort,
                     { pickedSources = emptySet(); pickedTags = emptySet(); updatesOnly = false },
@@ -169,14 +191,17 @@ fun OrbitTab(vm: MainViewModel, padding: PaddingValues) {
             else if (shown.isEmpty()) item("none", span = full) { EmptyState(Sym.SearchOff, stringResource(R.string.orbit_nothing_in_this_view), stringResource(R.string.orbit_try_another_tag_or_clear_search)) }
             groups.forEach { (title, apps) ->
                 if (title.isNotEmpty() && groups.size > 1) item("h-$title", span = full) { SectionTitle(title, Modifier.padding(start = 16.dp, top = 6.dp)) }
-                items(apps, key = { it.id }) { o ->
+                items(apps, key = { it.id }, contentType = { "orbit-app" }) { o ->
                     val item = items[o.id] ?: return@items
+                    val marked = o.id in picked; val markLabel = stringResource(R.string.orbit_mark_for_removal)
+                    val markBg = cs.error; val markFg = cs.onError
                     // Swipe right to mark an Orbit app for removal: the first swipe starts the batch, each further swipe adds one.
                     SwipeRow(RoundedCornerShape(28.dp), Modifier.padding(horizontal = 16.dp),
-                        right = SwipeAction(if (o.id in picked) Sym.Close else Sym.Delete, stringResource(R.string.orbit_mark_for_removal),
-                            cs.error, cs.onError, removes = false) { if (o.id in picked) togglePick(o.id) else { selecting = true; togglePick(o.id) } },
+                        right = remember(o.id, marked, markLabel, markBg, markFg) {
+                            SwipeAction(if (marked) Sym.Close else Sym.Delete, markLabel, markBg, markFg, removes = false) { if (!marked) selecting = true; togglePick(o.id) }
+                        },
                         hint = false) {
-                        OrbitCard(vm, o, item, twinMap[o.id], Modifier.fillMaxWidth(), selected = o.id in picked,
+                        OrbitCard(vm, o, item, twinMap[o.id], Modifier.fillMaxWidth(), selected = marked,
                             onOpen = { if (selecting) togglePick(o.id) else vm.selectApp(item, "orbit") }) { shareNow = false; acting = o.id }
                     }
                 }
@@ -185,12 +210,25 @@ fun OrbitTab(vm: MainViewModel, padding: PaddingValues) {
     }
     if (!s.seenOrbitHello) OrbitHello(vm)
     vm.orbitRefusal?.let { msg ->
+        val isMetrolist = "metrolist" in msg.lowercase()
+        val localizedMetrolist = stringResource(R.string.orbit_refused_metrolist)
+        val shownMsg = if (!isMetrolist) msg
+            else msg.replace("Orion does not want Metrolist to be added on Orion.", localizedMetrolist)
         AlertDialog(
             onDismissRequest = { vm.orbitRefusal = null },
             icon = { Icon(Sym.WarningAmber, null) },
             title = { Text(stringResource(R.string.guide_not_for_orbit)) },
-            text = { Text(msg) },
-            confirmButton = { Button({ vm.orbitRefusal = null }, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.common_ok)) } },
+            text = { Text(shownMsg) },
+            confirmButton = {
+                Button({
+                    vm.orbitRefusal = null
+                    if (isMetrolist) {
+                        adding = false
+                        add = null
+                        vm.openMusicCategory()
+                    }
+                }, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.common_ok)) }
+            },
         )
     }
     if (vm.orbitShareAsk) AlertDialog(
@@ -472,13 +510,33 @@ private fun OrbitEmpty() = Column(Modifier.fillMaxWidth().padding(horizontal = 4
 
 /** Shown instead of the filters while marking Orbit apps: how many are marked, remove them together, or cancel. */
 @Composable
-private fun SelectionBar(count: Int, onCancel: () -> Unit, onRemove: () -> Unit) {
+private fun SelectionBar(count: Int, total: Int, onCancel: () -> Unit, onSelectAll: () -> Unit, onRemove: () -> Unit) {
     val cs = MaterialTheme.colorScheme
-    Surface(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), shape = RoundedCornerShape(24.dp), color = cs.errorContainer) {
-        Row(Modifier.padding(start = 18.dp, end = 8.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(stringResource(R.string.orbit_selected_count, count), Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = cs.onErrorContainer, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            TextButton(onClick = onCancel) { Text(stringResource(R.string.common_cancel), color = cs.onErrorContainer) }
-            FilledTonalButton(onClick = onRemove, enabled = count > 0, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.orbit_remove_selected)) }
+    Surface(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), shape = RoundedCornerShape(24.dp), color = cs.errorContainer, contentColor = cs.onErrorContainer) {
+        Column(Modifier.padding(start = 6.dp, end = 12.dp, top = 4.dp, bottom = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onCancel) { Icon(Sym.Close, stringResource(R.string.common_cancel), tint = cs.onErrorContainer) }
+                Text(stringResource(R.string.orbit_selected_count, count), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, color = cs.onErrorContainer, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (count < total) {
+                    TextButton(onClick = onSelectAll) {
+                        Icon(Sym.DoneAll, null, Modifier.size(18.dp), tint = cs.onErrorContainer)
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(R.string.orbit_select_all), color = cs.onErrorContainer, maxLines = 1)
+                    }
+                }
+            }
+            Row(Modifier.fillMaxWidth().padding(start = 10.dp), horizontalArrangement = Arrangement.End) {
+                Button(
+                    onClick = onRemove,
+                    enabled = count > 0,
+                    shapes = ButtonDefaults.shapes(),
+                    colors = ButtonDefaults.buttonColors(containerColor = cs.error, contentColor = cs.onError),
+                ) {
+                    Icon(Sym.Delete, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.orbit_remove_selected), maxLines = 1)
+                }
+            }
         }
     }
 }
@@ -497,7 +555,7 @@ private fun OrbitCard(vm: MainViewModel, o: OrbitApp, item: AppItem, twin: AppIt
     val offeredVer = remember(item, stream) { (preferredVersionOption(item, stream)?.displayVersion() ?: item.latestVersion).removePrefix("v") }
     val line = when {
         o.error != null && o.versions.isEmpty() -> o.error to cs.error
-        st == CardState.DOWNLOADING -> (if (p > 0f) stringResource(R.string.common_downloading, p.toInt()) else stringResource(R.string.common_starting_download)) to cs.primary
+        st == CardState.DOWNLOADING -> downloadLine(item.id, p) to cs.primary
         st == CardState.READY -> stringResource(R.string.logic_ready_to_install) to cs.primary
         o.trackOnly && st == CardState.UPDATE -> stringResource(R.string.orbit_tracking_suffix, offeredVer) to cs.onSurfaceVariant
         st == CardState.UPDATE -> stringResource(R.string.orbit_version_update, local.orEmpty().removePrefix("v"), offeredVer) to cs.tertiary
@@ -727,7 +785,7 @@ fun OrbitAddSheet(vm: MainViewModel, base: OrbitApp?, onDismiss: () -> Unit) = O
     val joinedMsg = dr?.let { stringResource(R.string.orbit_joined_your_orbit, it.name) }
     Row(Modifier.fillMaxWidth().navigationBarsPadding().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (!editing && dr != null && dr.versions.isNotEmpty()) FilledTonalButton({
-            Orbit.refused(dr.url, dr.name, dr.packageName.orEmpty(), dr.author)?.let { vm.orbitRefuse(it) } ?: run { vm.orbitSave(dr); vm.haptic(H.SUCCESS); if (!dr.trackOnly) vm.download(dr.toItem(vm.s.daysFor(dr), vm.s.orbitStreamOf(dr), allowPre = dr.includePre || vm.s.orbitIncludePre)); close() }
+            Orbit.refused(dr.url, dr.name, dr.packageName.orEmpty(), dr.author)?.let { vm.orbitRefuse(it) } ?: run { vm.orbitSave(dr); vm.haptic(H.SUCCESS); if (!dr.trackOnly) vm.download(vm.orbitItem(dr)); close() }
         },
             modifier = Modifier.weight(1f).heightIn(min = 56.dp), shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.orbit_add_and_install), maxLines = 1) }
         Button({
@@ -1077,10 +1135,9 @@ private fun OrbitImportSheet(vm: MainViewModel, preset: List<OrbitApp>, onDismis
         }
         OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth().heightIn(min = 110.dp), shape = RoundedCornerShape(20.dp), label = { Text(stringResource(R.string.common_paste)) },
             placeholder = { Text(stringResource(R.string.orbit_import_placeholder)) }, maxLines = 8)
-        val have = orbit.map { it.id }.toSet()
         if (parsed.isNotEmpty()) Column(verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
             parsed.forEachIndexed { i, o ->
-                val already = o.id in have; val on = !already && o.id !in off
+                val already = orbit.any { Orbit.sameEntry(it, o) }; val on = !already && o.id !in off
                 SegmentedListItem({ if (!already) off = if (o.id in off) off - o.id else off + o.id }, ListItemDefaults.segmentedShapes(i, parsed.size),
                     colors = ListItemDefaults.segmentedColors(containerColor = if (on) cs.secondaryContainer else cs.surfaceContainerHigh),
                     leadingContent = { Icon(sourceIcon(Orbit.sourceOf(o.url)), null) },
@@ -1089,7 +1146,7 @@ private fun OrbitImportSheet(vm: MainViewModel, preset: List<OrbitApp>, onDismis
             }
         }
     }
-    val pick = parsed.filter { it.id !in off && it.id !in orbit.map { o -> o.id }.toSet() }
+    val pick = parsed.filter { it.id !in off && orbit.none { ex -> Orbit.sameEntry(ex, it) } }
     CtaButton(if (pick.isEmpty()) stringResource(R.string.common_add) else stringResource(R.string.orbit_add_count_to_orbit, pick.size), {
         importedAge?.let { days -> vm.set { it.copy(orbitMinAgeDays = days) } }
         vm.orbitImport(pick); close()
@@ -1100,7 +1157,6 @@ private fun OrbitImportSheet(vm: MainViewModel, preset: List<OrbitApp>, onDismis
 @Composable
 private fun OrbitDiscoverSheet(vm: MainViewModel, onPick: (OrbitApp) -> Unit, onDismiss: () -> Unit) = OrionSheet(onDismiss) {
     val cs = MaterialTheme.colorScheme; val orbit = LocalD.current.orbit
-    val have = remember(orbit) { orbit.mapTo(HashSet(orbit.size)) { it.id } }
     var q by remember { mutableStateOf("") }; var page by remember { mutableIntStateOf(1) }
     var debounced by remember { mutableStateOf("") }
     var list by remember { mutableStateOf<List<DirectoryApp>>(emptyList()) }; var more by remember { mutableStateOf(false) }
@@ -1126,7 +1182,7 @@ private fun OrbitDiscoverSheet(vm: MainViewModel, onPick: (OrbitApp) -> Unit, on
         verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
     ) {
         itemsIndexed(valid, key = { i, a -> "${a.configs.first().id}|$i" }) { i, a ->
-            val cfg = a.configs.first(); val added = cfg.id in have
+            val cfg = a.configs.first(); val added = orbit.any { Orbit.sameEntry(it, cfg) }
             SegmentedListItem(
                 { if (added) vm.toast(inOrbitMsg) else { vm.haptic(H.LIGHT); onPick(cfg) } },
                 ListItemDefaults.segmentedShapes(i, valid.size),
